@@ -124,6 +124,7 @@ async def _call_gemini(
     model: str,
     parts: list[dict],
     use_search: bool,
+    temperature: float = 0.2,
 ) -> tuple[str | None, int | None, str]:
     url = f"{GEMINI_BASE_URL}/{model}:generateContent"
     headers = {
@@ -133,7 +134,7 @@ async def _call_gemini(
     payload: dict = {
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
-            "temperature": 0.2,
+            "temperature": temperature,
             "maxOutputTokens": 350,
         },
     }
@@ -257,3 +258,81 @@ async def check_fact(
         "❓ <b>Не удалось проверить сейчас.</b>\n"
         "Нейросеть временно не ответила. Попробуйте через пару секунд."
     )
+
+
+def _build_joke_prompt(source_text: str, author_name: str | None, has_image: bool) -> str:
+    author_line = (
+        f"Автор сообщения: {author_name}. Можно безобидно и иронично обыграть имя автора в стиле дружеского подкола."
+        if author_name
+        else ""
+    )
+    image_line = " К сообщению приложено изображение — обыграй и его тоже." if has_image else ""
+    body = f"Сообщение: {source_text}" if source_text else "Обыграй приложенное изображение."
+
+    return (
+        f"Ты — остроумный стендап-комик в дружеском Telegram-чате.{image_line}\n"
+        "Придумай одну короткую, едкую и смешную шутку (1–3 предложения) в духе сухого сарказма, "
+        "циничной иронии или лёгкого чёрного юмора на основе сообщения ниже. "
+        "Отвечай на том же языке, на котором написано сообщение (по умолчанию — на русском).\n"
+        f"{author_line}\n\n"
+        "Обязательные правила:\n"
+        "- Строго без травли, жёстких оскорблений, унижений, разжигания ненависти, дискриминации, "
+        "насилия, самоповреждения, реальных трагедий и сексуального контента.\n"
+        "- Без Markdown (никаких **, *, #, `).\n"
+        "- Без вступлений вроде «Вот шутка:» — сразу напиши саму шутку.\n\n"
+        f"{body}"
+    )
+
+
+async def make_joke(
+    source_text: str,
+    api_key: str,
+    author_name: str | None = None,
+    image_bytes: bytes | None = None,
+    image_mime: str = "image/jpeg",
+    models: Iterable[str] | None = None,
+) -> str:
+    """Generates a short sarcastic / light-dark-humor joke from a message."""
+    parts: list[dict] = [
+        {"text": _build_joke_prompt(source_text.strip(), author_name, has_image=bool(image_bytes))}
+    ]
+    if image_bytes:
+        parts.append(
+            {
+                "inline_data": {
+                    "mime_type": image_mime,
+                    "data": base64.b64encode(image_bytes).decode("ascii"),
+                }
+            }
+        )
+
+    model_list = list(models) if models is not None else get_models()
+    last_error = ""
+    saw_rate_limit = False
+
+    async with aiohttp.ClientSession() as session:
+        for model in model_list:
+            text, status, err = await _call_gemini(
+                session, api_key, model, parts, use_search=False, temperature=0.9
+            )
+            if text:
+                logger.info("Joke generated with %s", model)
+                cleaned = text.strip()
+                if len(cleaned) > 1000:
+                    cleaned = cleaned[:997] + "..."
+                return f"🃏 {html.escape(cleaned)}"
+
+            logger.warning("Gemini joke %s failed [%s]: %s", model, status, err)
+            last_error = f"{model}: {status or 'err'} {err}"
+            if status == 429:
+                saw_rate_limit = True
+            if status == 401 or status is None:
+                break
+
+    logger.error("All Gemini models failed for joke. Last error: %s", last_error)
+    if saw_rate_limit:
+        return (
+            "⏳ <b>Превышен лимит запросов к нейросети.</b>\n"
+            "Попробуйте через минуту."
+        )
+    return "🃏 Не получилось придумать шутку прямо сейчас — попробуйте ещё раз."

@@ -30,7 +30,7 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from aiohttp import web
 from dotenv import load_dotenv
 
-from fact_checker import check_fact
+from fact_checker import check_fact, make_joke
 
 load_dotenv()
 
@@ -55,6 +55,12 @@ TRIGGER_ANY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Matches standalone reply trigger like "шутка", "шутку!", "пошути?"
+JOKE_TRIGGER_RE = re.compile(
+    r"^\s*(?:шутк[ау]|пошути)\s*[?!.,…]*\s*$",
+    re.IGNORECASE,
+)
+
 router = Router()
 
 
@@ -62,6 +68,18 @@ def _strip_mention(text: str, bot_username: str | None) -> str:
     if not bot_username:
         return text
     return re.sub(rf"@{re.escape(bot_username)}\b", "", text, flags=re.IGNORECASE).strip()
+
+
+def is_joke_trigger(text: str, bot_username: str | None) -> tuple[bool, bool]:
+    """Returns (is_joke, was_mentioned)."""
+    raw = (text or "").strip()
+    if not raw:
+        return False, False
+    mentioned = bool(
+        bot_username and re.search(rf"@{re.escape(bot_username)}\b", raw, flags=re.IGNORECASE)
+    )
+    cleaned = _strip_mention(raw, bot_username)
+    return bool(JOKE_TRIGGER_RE.match(cleaned)), mentioned
 
 
 def extract_claim(
@@ -164,14 +182,65 @@ async def _handle_fact_check(message: Message, bot: Bot, inline_claim: str) -> N
     await message.reply(verdict, disable_web_page_preview=True)
 
 
+def _get_author_name(message: Message) -> str | None:
+    if message.from_user and not message.from_user.is_bot:
+        return (message.from_user.first_name or message.from_user.username or "").strip() or None
+    if message.sender_chat and message.sender_chat.title:
+        return message.sender_chat.title.strip() or None
+    return None
+
+
+async def _handle_joke(message: Message, bot: Bot, inline_text: str = "") -> None:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        await message.reply("⚠️ Не задан <code>GEMINI_API_KEY</code> в настройках бота.")
+        return
+
+    source_text = inline_text.strip()
+    author_name: str | None = None
+    image_bytes: bytes | None = None
+
+    if not source_text and message.reply_to_message:
+        replied = message.reply_to_message
+        source_text = (replied.text or replied.caption or "").strip()
+        author_name = _get_author_name(replied)
+        if replied.photo:
+            try:
+                image_bytes = await _download_photo(bot, replied)
+            except Exception as exc:
+                logger.warning("Failed to download replied photo for joke: %s", exc)
+    elif not source_text and message.photo:
+        author_name = _get_author_name(message)
+        try:
+            image_bytes = await _download_photo(bot, message)
+        except Exception as exc:
+            logger.warning("Failed to download attached photo for joke: %s", exc)
+
+    if not source_text and not image_bytes:
+        await message.reply("Ответь (reply) словом <b>«шутка»</b> на сообщение, из которого сделать шутку.")
+        return
+
+    with suppress(Exception):
+        await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+
+    joke = await make_joke(
+        source_text=source_text,
+        api_key=api_key,
+        author_name=author_name,
+        image_bytes=image_bytes,
+    )
+    await message.reply(joke, disable_web_page_preview=True)
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     await message.reply(
-        "👋 Привет! Я быстро проверяю факты в Telegram-группах.\n\n"
+        "👋 Привет! Я проверяю факты и шучу в Telegram-группах.\n\n"
         "<b>Как пользоваться:</b>\n"
         "1. Добавь меня в группу (и отключи Group Privacy в @BotFather, или дай права админа).\n"
-        "2. Ответь на любое сообщение или скриншот фразой <b>«это правда?»</b>.\n"
-        "3. Или напиши прямо: <i>«Это правда, что …?»</i> / команду <code>/check</code>."
+        "2. Ответь на сообщение или скриншот фразой <b>«это правда?»</b> — проверю факт.\n"
+        "3. Или напиши прямо: <i>«Это правда, что …?»</i> / <code>/check</code>.\n"
+        "4. Ответь на сообщение словом <b>«шутка»</b> (или <code>/joke</code>) — выдам короткую саркастичную шутку."
     )
 
 
@@ -187,6 +256,13 @@ async def cmd_check(message: Message, bot: Bot) -> None:
     await _handle_fact_check(message, bot, inline_claim)
 
 
+@router.message(Command("joke", "shutka"))
+async def cmd_joke(message: Message, bot: Bot) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    inline_text = parts[1].strip() if len(parts) > 1 else ""
+    await _handle_joke(message, bot, inline_text)
+
+
 @router.message(F.text | F.caption)
 async def on_message(message: Message, bot: Bot) -> None:
     if not message.from_user or message.from_user.is_bot:
@@ -198,10 +274,17 @@ async def on_message(message: Message, bot: Bot) -> None:
 
     me = await bot.me()
     is_private = message.chat.type == ChatType.PRIVATE
+    has_reply = bool(message.reply_to_message)
+
+    joke_hit, mentioned = is_joke_trigger(text, me.username)
+    if joke_hit and (has_reply or mentioned or is_private or bool(message.photo)):
+        await _handle_joke(message, bot)
+        return
+
     should_respond, inline_claim = extract_claim(
         text=text,
         bot_username=me.username,
-        has_reply=bool(message.reply_to_message),
+        has_reply=has_reply,
         is_private=is_private,
     )
     if not should_respond:
