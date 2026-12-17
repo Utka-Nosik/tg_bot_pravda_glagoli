@@ -184,9 +184,15 @@ async def _handle_fact_check(message: Message, bot: Bot, inline_claim: str) -> N
 
 def _get_author_name(message: Message) -> str | None:
     if message.from_user and not message.from_user.is_bot:
-        return (message.from_user.first_name or message.from_user.username or "").strip() or None
+        for candidate in (message.from_user.first_name, message.from_user.username):
+            cleaned = (candidate or "").strip()
+            if cleaned and any(ch.isalnum() for ch in cleaned):
+                return cleaned
+        return None
     if message.sender_chat and message.sender_chat.title:
-        return message.sender_chat.title.strip() or None
+        cleaned = message.sender_chat.title.strip()
+        if cleaned and any(ch.isalnum() for ch in cleaned):
+            return cleaned
     return None
 
 
