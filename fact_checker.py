@@ -17,14 +17,18 @@ import aiohttp
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
 ]
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+
+# Remembers if Google Search grounding is unavailable on the current plan
+# (avoids hitting 429/403 on every request on the free tier).
+_search_disabled_runtime = False
 
 VERDICT_MAP = {
     "ПРАВДА": "✅ <b>Правда</b>",
@@ -121,7 +125,11 @@ async def _call_gemini(
     parts: list[dict],
     use_search: bool,
 ) -> tuple[str | None, int | None, str]:
-    url = f"{GEMINI_BASE_URL}/{model}:generateContent?key={api_key}"
+    url = f"{GEMINI_BASE_URL}/{model}:generateContent"
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
     payload: dict = {
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
@@ -135,6 +143,7 @@ async def _call_gemini(
     try:
         async with session.post(
             url,
+            headers=headers,
             json=payload,
             timeout=aiohttp.ClientTimeout(total=20),
         ) as resp:
@@ -173,36 +182,77 @@ async def check_fact(
             }
         )
 
+    global _search_disabled_runtime
+
     model_list = list(models) if models is not None else get_models()
+    search_mode = os.getenv("GEMINI_USE_SEARCH", "auto").strip().lower()
+    want_search = (search_mode in ("1", "true", "on", "yes")) or (
+        search_mode == "auto" and not _search_disabled_runtime
+    )
+
     last_error = ""
+    saw_rate_limit = False
 
     async with aiohttp.ClientSession() as session:
         for model in model_list:
-            # 1. Try with Google Search grounding for up-to-date fact-checking
-            text, status, err = await _call_gemini(session, api_key, model, parts, use_search=True)
-            if text:
-                logger.info("Fact-checked with %s (search=on)", model)
-                return _format_response(text)
+            if want_search:
+                text, status, err = await _call_gemini(
+                    session, api_key, model, parts, use_search=True
+                )
+                if text:
+                    logger.info("Fact-checked with %s (search=on)", model)
+                    return _format_response(text)
 
-            logger.warning("Gemini %s (search=on) failed [%s]: %s", model, status, err)
-            last_error = f"{model}: {status or 'err'} {err}"
+                logger.warning("Gemini %s (search=on) failed [%s]: %s", model, status, err)
+                last_error = f"{model}: {status or 'err'} {err}"
 
-            # 2. If search tool is unsupported or rejected (400/403), retry without search
-            if status in (400, 403):
-                text, status2, err2 = await _call_gemini(
+                if status == 401 or status is None:
+                    break
+                if status == 404:
+                    continue
+                if status not in (400, 403, 429):
+                    continue
+                if status == 429:
+                    saw_rate_limit = True
+
+                # Retry without Google Search grounding (free tier often returns 429/403 for it)
+                text2, status2, err2 = await _call_gemini(
+                    session, api_key, model, parts, use_search=False
+                )
+                if text2:
+                    if search_mode == "auto":
+                        _search_disabled_runtime = True
+                        logger.info("Disabled Google Search grounding automatically (free tier).")
+                    logger.info("Fact-checked with %s (search=off)", model)
+                    return _format_response(text2)
+
+                logger.warning("Gemini %s (search=off) failed [%s]: %s", model, status2, err2)
+                last_error = f"{model}: {status2 or 'err'} {err2}"
+                if status2 == 429:
+                    saw_rate_limit = True
+                if status2 == 401 or status2 is None:
+                    break
+            else:
+                text, status, err = await _call_gemini(
                     session, api_key, model, parts, use_search=False
                 )
                 if text:
                     logger.info("Fact-checked with %s (search=off)", model)
                     return _format_response(text)
-                logger.warning("Gemini %s (search=off) failed [%s]: %s", model, status2, err2)
-                last_error = f"{model}: {status2 or 'err'} {err2}"
 
-            # If key itself is invalid (401) or network/SSL is unreachable, stop retrying other models
-            if status == 401 or status is None:
-                break
+                logger.warning("Gemini %s (search=off) failed [%s]: %s", model, status, err)
+                last_error = f"{model}: {status or 'err'} {err}"
+                if status == 429:
+                    saw_rate_limit = True
+                if status == 401 or status is None:
+                    break
 
     logger.error("All Gemini models failed. Last error: %s", last_error)
+    if saw_rate_limit:
+        return (
+            "⏳ <b>Превышен лимит запросов к нейросети.</b>\n"
+            "Попробуйте через минуту или проверьте квоту в Google AI Studio."
+        )
     return (
         "❓ <b>Не удалось проверить сейчас.</b>\n"
         "Нейросеть временно не ответила. Попробуйте через пару секунд."
