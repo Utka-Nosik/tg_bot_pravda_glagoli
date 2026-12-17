@@ -1,0 +1,209 @@
+"""
+Fact-checking service using Google Gemini REST API.
+Supports text claims and optional Telegram photo screenshots,
+with automatic Google Search grounding (and graceful fallback).
+"""
+from __future__ import annotations
+
+import base64
+import html
+import logging
+import os
+from datetime import datetime, timezone
+from typing import Iterable
+
+import aiohttp
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+]
+
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+
+VERDICT_MAP = {
+    "ПРАВДА": "✅ <b>Правда</b>",
+    "ЛОЖЬ": "❌ <b>Ложь / Фейк</b>",
+    "ФЕЙК": "❌ <b>Ложь / Фейк</b>",
+    "ЧАСТИЧНО": "⚠️ <b>Частично правда</b>",
+    "ЧАСТИЧНО ПРАВДА": "⚠️ <b>Частично правда</b>",
+    "НЕТОЧНО": "⚠️ <b>Частично правда</b>",
+    "НЕ ПОДТВЕРЖДЕНО": "❓ <b>Невозможно подтвердить</b>",
+    "НЕИЗВЕСТНО": "❓ <b>Невозможно подтвердить</b>",
+}
+
+
+def get_models() -> list[str]:
+    raw = os.getenv("GEMINI_MODELS", "").strip()
+    if not raw:
+        return list(DEFAULT_MODELS)
+    models = [m.strip() for m in raw.split(",") if m.strip()]
+    return models or list(DEFAULT_MODELS)
+
+
+def _build_prompt(claim: str, has_image: bool) -> str:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    image_note = (
+        " К сообщению приложено изображение/скриншот — прочитай текст на нём и проверь утверждение на изображении."
+        if has_image
+        else ""
+    )
+    claim_block = f"Утверждение: {claim}" if claim else "Утверждение находится на приложенном изображении."
+
+    return (
+        f"Ты — краткий и точный фактчекер для Telegram-группы. Сегодняшняя дата: {today}.{image_note}\n"
+        "Проверь утверждение пользователя и ответь на том же языке, на котором оно написано "
+        "(если непонятно — на русском).\n\n"
+        "Правила:\n"
+        "- Отвечай максимально коротко: 1–3 простых предложения, без воды и вступлений.\n"
+        "- Не используй Markdown (никаких **, *, #, `).\n"
+        "- Если факт свежий или спорный и точных данных нет — выбери НЕ ПОДТВЕРЖДЕНО.\n"
+        "- Если это шутка, очевидный мем или субъективное мнение — кратко укажи это.\n\n"
+        "Ответь СТРОГО в двух строках:\n"
+        "ВЕРДИКТ: [одно из: ПРАВДА | ЛОЖЬ | ЧАСТИЧНО | НЕ ПОДТВЕРЖДЕНО]\n"
+        "ПОЯСНЕНИЕ: [короткое объяснение 1–3 предложения]\n\n"
+        f"{claim_block}"
+    )
+
+
+def _format_response(raw_text: str) -> str:
+    lines = [line.strip() for line in raw_text.strip().splitlines() if line.strip()]
+    verdict_header = None
+    explanation_lines: list[str] = []
+
+    for i, line in enumerate(lines):
+        upper = line.upper()
+        if upper.startswith("ВЕРДИКТ:") or upper.startswith("VERDICT:"):
+            val = line.split(":", 1)[1].strip().upper().strip("[] .!✅❌⚠️❓")
+            verdict_header = VERDICT_MAP.get(val)
+            if not verdict_header:
+                if "ЧАСТИЧ" in val or "НЕТОЧ" in val:
+                    verdict_header = VERDICT_MAP["ЧАСТИЧНО"]
+                elif "ПРАВДА" in val and "НЕ" not in val:
+                    verdict_header = VERDICT_MAP["ПРАВДА"]
+                elif "ЛОЖ" in val or "ФЕЙК" in val or "НЕПРАВДА" in val:
+                    verdict_header = VERDICT_MAP["ЛОЖЬ"]
+                else:
+                    verdict_header = VERDICT_MAP["НЕ ПОДТВЕРЖДЕНО"]
+        elif upper.startswith("ПОЯСНЕНИЕ:") or upper.startswith("EXPLANATION:"):
+            first = line.split(":", 1)[1].strip()
+            if first:
+                explanation_lines.append(first)
+            explanation_lines.extend(lines[i + 1 :])
+            break
+
+    if not explanation_lines:
+        # Fallback if the model ignored the two-line format
+        cleaned = raw_text.strip()
+        if len(cleaned) > 1000:
+            cleaned = cleaned[:997] + "..."
+        if verdict_header:
+            return f"{verdict_header}\n{html.escape(cleaned)}"
+        return html.escape(cleaned)
+
+    explanation = " ".join(explanation_lines).strip()
+    if len(explanation) > 1000:
+        explanation = explanation[:997] + "..."
+
+    header = verdict_header or VERDICT_MAP["НЕ ПОДТВЕРЖДЕНО"]
+    return f"{header}\n{html.escape(explanation)}"
+
+
+async def _call_gemini(
+    session: aiohttp.ClientSession,
+    api_key: str,
+    model: str,
+    parts: list[dict],
+    use_search: bool,
+) -> tuple[str | None, int | None, str]:
+    url = f"{GEMINI_BASE_URL}/{model}:generateContent?key={api_key}"
+    payload: dict = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 350,
+        },
+    }
+    if use_search:
+        payload["tools"] = [{"google_search": {}}]
+
+    try:
+        async with session.post(
+            url,
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=20),
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    return None, 200, "empty candidates"
+                res_parts = candidates[0].get("content", {}).get("parts") or []
+                text = "".join(p.get("text", "") for p in res_parts).strip()
+                if text:
+                    return text, 200, ""
+                return None, 200, "empty text"
+            err = (await resp.text())[:300]
+            return None, resp.status, err
+    except Exception as exc:
+        return None, None, str(exc)
+
+
+async def check_fact(
+    claim: str,
+    api_key: str,
+    image_bytes: bytes | None = None,
+    image_mime: str = "image/jpeg",
+    models: Iterable[str] | None = None,
+) -> str:
+    """Checks a claim via Gemini and returns an HTML-formatted short Telegram reply."""
+    parts: list[dict] = [{"text": _build_prompt(claim.strip(), has_image=bool(image_bytes))}]
+    if image_bytes:
+        parts.append(
+            {
+                "inline_data": {
+                    "mime_type": image_mime,
+                    "data": base64.b64encode(image_bytes).decode("ascii"),
+                }
+            }
+        )
+
+    model_list = list(models) if models is not None else get_models()
+    last_error = ""
+
+    async with aiohttp.ClientSession() as session:
+        for model in model_list:
+            # 1. Try with Google Search grounding for up-to-date fact-checking
+            text, status, err = await _call_gemini(session, api_key, model, parts, use_search=True)
+            if text:
+                logger.info("Fact-checked with %s (search=on)", model)
+                return _format_response(text)
+
+            logger.warning("Gemini %s (search=on) failed [%s]: %s", model, status, err)
+            last_error = f"{model}: {status or 'err'} {err}"
+
+            # 2. If search tool is unsupported or rejected (400/403), retry without search
+            if status in (400, 403):
+                text, status2, err2 = await _call_gemini(
+                    session, api_key, model, parts, use_search=False
+                )
+                if text:
+                    logger.info("Fact-checked with %s (search=off)", model)
+                    return _format_response(text)
+                logger.warning("Gemini %s (search=off) failed [%s]: %s", model, status2, err2)
+                last_error = f"{model}: {status2 or 'err'} {err2}"
+
+            # If key itself is invalid (401) or network/SSL is unreachable, stop retrying other models
+            if status == 401 or status is None:
+                break
+
+    logger.error("All Gemini models failed. Last error: %s", last_error)
+    return (
+        "❓ <b>Не удалось проверить сейчас.</b>\n"
+        "Нейросеть временно не ответила. Попробуйте через пару секунд."
+    )
