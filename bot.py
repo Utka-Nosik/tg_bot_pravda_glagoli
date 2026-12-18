@@ -400,8 +400,16 @@ async def cmd_cancel(message: Message, state: FSMContext) -> None:
         await state.set_state(None)
         cancelled = True
     replied = message.reply_to_message
-    if replied and _ORACLE_SESSIONS.pop((message.chat.id, replied.message_id), None) is not None:
-        cancelled = True
+    if replied:
+        okey = (message.chat.id, replied.message_id)
+        osess = _ORACLE_SESSIONS.get(okey)
+        sender_uid = message.from_user.id if message.from_user else None
+        if osess and (
+            message.chat.type == ChatType.PRIVATE
+            or osess.get("initiator_user_id") in (None, sender_uid)
+        ):
+            _ORACLE_SESSIONS.pop(okey, None)
+            cancelled = True
     if message.chat.type == ChatType.PRIVATE:
         prev_id = _ORACLE_LATEST_PRIVATE.pop(message.chat.id, None)
         if prev_id is not None and _ORACLE_SESSIONS.pop((message.chat.id, prev_id), None) is not None:
@@ -606,19 +614,7 @@ async def _run_oracle_turn(
 
     if status == "ask":
         session["history"].append(("Оракул", re.sub(r"<[^>]+>", "", html_msg).split("\n")[0].strip()))
-        # If someone else triggered "нагадай" on User A's question, mention User A for ForceReply
-        subject_uid = session.get("subject_user_id")
-        subject_name = session.get("subject_author")
-        if (
-            subject_uid
-            and subject_name
-            and reply_target.from_user
-            and reply_target.from_user.id != subject_uid
-            and session["turn"] == 0
-        ):
-            mention = f'<a href="tg://user?id={subject_uid}">{html.escape(subject_name)}</a>'
-            html_msg = f"{mention}, {html_msg}"
-
+        # Reply directly to the initiator's message so ForceReply(selective=True) targets only them
         try:
             sent = await reply_target.reply(
                 html_msg,
@@ -664,12 +660,14 @@ async def _start_oracle(message: Message, bot: Bot, inline_question: str) -> Non
         return
 
     thread_id = message.message_thread_id if getattr(message, "is_topic_message", False) else None
+    initiator_user_id = message.from_user.id if message.from_user else None
     session = {
         "chat_id": message.chat.id,
         "thread_id": thread_id,
         "original_question": question,
         "subject_author": subject_author,
         "subject_user_id": subject_user_id,
+        "initiator_user_id": initiator_user_id,
         "history": [],
         "people": [],
         "turn": 0,
@@ -697,11 +695,19 @@ async def _try_handle_oracle_reply(message: Message, bot: Bot, text: str) -> boo
     if key is None:
         return False
 
-    session = _ORACLE_SESSIONS.pop(key, None)
-    if is_private:
-        _ORACLE_LATEST_PRIVATE.pop(chat_id, None)
+    session = _ORACLE_SESSIONS.get(key)
     if not session:
         return False
+
+    # Only the user who triggered "нагадай" can answer its clarifying questions in a group
+    initiator_uid = session.get("initiator_user_id")
+    sender_uid = message.from_user.id if message.from_user else None
+    if not is_private and initiator_uid is not None and sender_uid != initiator_uid:
+        return False
+
+    _ORACLE_SESSIONS.pop(key, None)
+    if is_private:
+        _ORACLE_LATEST_PRIVATE.pop(chat_id, None)
 
     if text.strip().lower() in ("отмена", "отменить", "стоп", "cancel"):
         await _safe_reply(message, "❌ Гадание отменено.")
