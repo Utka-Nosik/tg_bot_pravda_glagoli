@@ -262,7 +262,8 @@ async def check_fact(
 
 def _build_joke_prompt(source_text: str, author_name: str | None, has_image: bool) -> str:
     author_line = (
-        f"Автор сообщения: {author_name}. Можно коротко и нагловато (по-дружески) подколоть его по имени."
+        f"Автор сообщения: {author_name}. Можешь коротко обратиться по имени (по желанию), "
+        "но НЕ обыгрывай смысл ника и НЕ шути про имя/эмодзи — шути именно про само сообщение."
         if author_name
         else ""
     )

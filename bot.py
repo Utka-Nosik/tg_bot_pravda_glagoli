@@ -24,6 +24,7 @@ from contextlib import suppress
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatType, ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramAPIError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
@@ -42,6 +43,7 @@ logger = logging.getLogger(__name__)
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
 WEBHOOK_PATH = "/webhook"
+ANONYMOUS_ADMIN_ID = 1087968824  # Telegram's GroupAnonymousBot (real human admin)
 
 # Matches standalone trigger like "это правда?", "это правда или нет??", "это правда ли"
 TRIGGER_ONLY_RE = re.compile(
@@ -145,17 +147,42 @@ async def _download_photo(bot: Bot, message: Message) -> bytes | None:
     return buf.getvalue()
 
 
+async def _safe_reply(message: Message, text: str) -> None:
+    try:
+        await message.reply(text, disable_web_page_preview=True)
+    except TelegramBadRequest as exc:
+        logger.warning(
+            "reply() failed in chat %s (%s), trying answer(): %s",
+            message.chat.id,
+            message.chat.type,
+            exc,
+        )
+        try:
+            await message.answer(text, disable_web_page_preview=True)
+        except TelegramAPIError as exc2:
+            logger.error("answer() also failed in chat %s: %s", message.chat.id, exc2)
+    except TelegramAPIError as exc:
+        logger.error("Failed to reply in chat %s (%s): %s", message.chat.id, message.chat.type, exc)
+
+
+def _get_real_reply(message: Message) -> Message | None:
+    replied = message.reply_to_message
+    if not replied or getattr(replied, "forum_topic_created", None):
+        return None
+    return replied
+
+
 async def _handle_fact_check(message: Message, bot: Bot, inline_claim: str) -> None:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        await message.reply("⚠️ Не задан <code>GEMINI_API_KEY</code> в настройках бота.")
+        await _safe_reply(message, "⚠️ Не задан <code>GEMINI_API_KEY</code> в настройках бота.")
         return
 
     claim = inline_claim.strip()
     image_bytes: bytes | None = None
+    replied = _get_real_reply(message)
 
-    if not claim and message.reply_to_message:
-        replied = message.reply_to_message
+    if not claim and replied:
         claim = (replied.text or replied.caption or "").strip()
         if replied.photo:
             try:
@@ -169,9 +196,10 @@ async def _handle_fact_check(message: Message, bot: Bot, inline_claim: str) -> N
             logger.warning("Failed to download attached photo: %s", exc)
 
     if not claim and not image_bytes:
-        await message.reply(
+        await _safe_reply(
+            message,
             "Ответь (reply) фразой <b>«это правда?»</b> на сообщение, которое нужно проверить, "
-            "или напиши так:\n<i>«Это правда, что …?»</i>"
+            "или напиши так:\n<i>«Это правда, что …?»</i>",
         )
         return
 
@@ -179,7 +207,7 @@ async def _handle_fact_check(message: Message, bot: Bot, inline_claim: str) -> N
         await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
 
     verdict = await check_fact(claim=claim, api_key=api_key, image_bytes=image_bytes)
-    await message.reply(verdict, disable_web_page_preview=True)
+    await _safe_reply(message, verdict)
 
 
 def _get_author_name(message: Message) -> str | None:
@@ -199,15 +227,15 @@ def _get_author_name(message: Message) -> str | None:
 async def _handle_joke(message: Message, bot: Bot, inline_text: str = "") -> None:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        await message.reply("⚠️ Не задан <code>GEMINI_API_KEY</code> в настройках бота.")
+        await _safe_reply(message, "⚠️ Не задан <code>GEMINI_API_KEY</code> в настройках бота.")
         return
 
     source_text = inline_text.strip()
     author_name: str | None = None
     image_bytes: bytes | None = None
+    replied = _get_real_reply(message)
 
-    if not source_text and message.reply_to_message:
-        replied = message.reply_to_message
+    if not source_text and replied:
         source_text = (replied.text or replied.caption or "").strip()
         author_name = _get_author_name(replied)
         if replied.photo:
@@ -223,7 +251,10 @@ async def _handle_joke(message: Message, bot: Bot, inline_text: str = "") -> Non
             logger.warning("Failed to download attached photo for joke: %s", exc)
 
     if not source_text and not image_bytes:
-        await message.reply("Ответь (reply) словом <b>«шутка»</b> на сообщение, из которого сделать шутку.")
+        await _safe_reply(
+            message,
+            "Ответь (reply) словом <b>«шутка»</b> на сообщение, из которого сделать шутку.",
+        )
         return
 
     with suppress(Exception):
@@ -235,18 +266,19 @@ async def _handle_joke(message: Message, bot: Bot, inline_text: str = "") -> Non
         author_name=author_name,
         image_bytes=image_bytes,
     )
-    await message.reply(joke, disable_web_page_preview=True)
+    await _safe_reply(message, joke)
 
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
-    await message.reply(
+    await _safe_reply(
+        message,
         "👋 Привет! Я проверяю факты и шучу в Telegram-группах.\n\n"
         "<b>Как пользоваться:</b>\n"
         "1. Добавь меня в группу (и отключи Group Privacy в @BotFather, или дай права админа).\n"
         "2. Ответь на сообщение или скриншот фразой <b>«это правда?»</b> — проверю факт.\n"
         "3. Или напиши прямо: <i>«Это правда, что …?»</i> / <code>/check</code>.\n"
-        "4. Ответь на сообщение словом <b>«шутка»</b> (или <code>/joke</code>) — выдам короткую саркастичную шутку."
+        "4. Ответь на сообщение словом <b>«шутка»</b> (или <code>/joke</code>) — выдам короткую шутку.",
     )
 
 
@@ -271,7 +303,8 @@ async def cmd_joke(message: Message, bot: Bot) -> None:
 
 @router.message(F.text | F.caption)
 async def on_message(message: Message, bot: Bot) -> None:
-    if not message.from_user or message.from_user.is_bot:
+    user = message.from_user
+    if user and user.is_bot and user.id != ANONYMOUS_ADMIN_ID:
         return
 
     text = message.text or message.caption or ""
@@ -280,10 +313,11 @@ async def on_message(message: Message, bot: Bot) -> None:
 
     me = await bot.me()
     is_private = message.chat.type == ChatType.PRIVATE
-    has_reply = bool(message.reply_to_message)
+    has_reply = bool(_get_real_reply(message))
 
     joke_hit, mentioned = is_joke_trigger(text, me.username)
     if joke_hit and (has_reply or mentioned or is_private or bool(message.photo)):
+        logger.info("Trigger=joke chat=%s (%s) reply=%s", message.chat.id, message.chat.type, has_reply)
         await _handle_joke(message, bot)
         return
 
@@ -296,6 +330,7 @@ async def on_message(message: Message, bot: Bot) -> None:
     if not should_respond:
         return
 
+    logger.info("Trigger=fact chat=%s (%s) reply=%s", message.chat.id, message.chat.type, has_reply)
     await _handle_fact_check(message, bot, inline_claim)
 
 
