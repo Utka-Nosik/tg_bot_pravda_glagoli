@@ -15,22 +15,46 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import io
 import logging
 import os
 import re
+import time
 from contextlib import suppress
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ChatType, ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    CallbackQuery,
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    WebAppInfo,
+)
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from dotenv import load_dotenv
 
+from divination import (
+    DIVINATION_HTML,
+    DivinationProfile,
+    analyze_divination_profile,
+    answer_divination_question,
+    calculate_profile,
+    create_form_token,
+    parse_birth_date,
+    parse_name_and_date,
+    verify_form_token,
+)
 from fact_checker import check_fact, make_joke
 
 load_dotenv()
@@ -44,6 +68,18 @@ logger = logging.getLogger(__name__)
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
 WEBHOOK_PATH = "/webhook"
 ANONYMOUS_ADMIN_ID = 1087968824  # Telegram's GroupAnonymousBot (real human admin)
+DIVINATION_TTL_SECONDS = 20 * 60  # 20 minutes
+
+# Runtime config populated in run() for building form URLs & signing tokens
+_RUNTIME_WEBHOOK_BASE = ""
+_RUNTIME_SECRET = ""
+
+
+class DivinationStates(StatesGroup):
+    waiting_info = State()
+    waiting_date = State()
+    waiting_name = State()
+    waiting_question = State()
 
 # Matches standalone trigger like "это правда?", "это правда или нет??", "это правда ли"
 TRIGGER_ONLY_RE = re.compile(
@@ -60,6 +96,12 @@ TRIGGER_ANY_RE = re.compile(
 # Matches standalone reply trigger like "шутка", "шутку!", "пошути?"
 JOKE_TRIGGER_RE = re.compile(
     r"^\s*(?:шутк[ау]|пошути)\s*[?!.,…]*\s*$",
+    re.IGNORECASE,
+)
+
+# Matches divination trigger like "гадание", "погадай!", "таро?", "аркан"
+DIVINATION_TRIGGER_RE = re.compile(
+    r"^\s*(?:гадани[ея]|погадай|погадать|гадать|таро|аркан|нумерология)\s*[?!.,…]*\s*$",
     re.IGNORECASE,
 )
 
@@ -82,6 +124,14 @@ def is_joke_trigger(text: str, bot_username: str | None) -> tuple[bool, bool]:
     )
     cleaned = _strip_mention(raw, bot_username)
     return bool(JOKE_TRIGGER_RE.match(cleaned)), mentioned
+
+
+def is_divination_trigger(text: str, bot_username: str | None) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    cleaned = _strip_mention(raw, bot_username)
+    return bool(DIVINATION_TRIGGER_RE.match(cleaned))
 
 
 def extract_claim(
@@ -273,18 +323,193 @@ async def _handle_joke(message: Message, bot: Bot, inline_text: str = "") -> Non
 async def cmd_start(message: Message) -> None:
     await _safe_reply(
         message,
-        "👋 Привет! Я проверяю факты и шучу в Telegram-группах.\n\n"
+        "👋 Привет! Я проверяю факты, шучу и гадаю в Telegram-группах.\n\n"
         "<b>Как пользоваться:</b>\n"
         "1. Добавь меня в группу (и отключи Group Privacy в @BotFather, или дай права админа).\n"
         "2. Ответь на сообщение или скриншот фразой <b>«это правда?»</b> — проверю факт.\n"
         "3. Или напиши прямо: <i>«Это правда, что …?»</i> / <code>/check</code>.\n"
-        "4. Ответь на сообщение словом <b>«шутка»</b> (или <code>/joke</code>) — выдам короткую шутку.",
+        "4. Ответь на сообщение словом <b>«шутка»</b> (или <code>/joke</code>) — выдам короткую шутку.\n"
+        "5. Напиши <b>«гадание»</b> (или <code>/gadanie</code>) — разбор знака зодиака, нумерологии, арканов Таро и ответ на твой вопрос.",
     )
 
 
 @router.message(Command("help"))
 async def cmd_help(message: Message) -> None:
     await cmd_start(message)
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    cur = await state.get_state()
+    if cur is None:
+        return
+    await state.set_state(None)
+    await _safe_reply(message, "❌ Гадание отменено.")
+
+
+async def _start_divination(message: Message, state: FSMContext) -> None:
+    user = message.from_user
+    if not user:
+        return
+    is_private = message.chat.type == ChatType.PRIVATE
+    thread_id = message.message_thread_id if getattr(message, "is_topic_message", False) else None
+
+    buttons: list[list[InlineKeyboardButton]] = []
+    if _RUNTIME_WEBHOOK_BASE.startswith("https://") and _RUNTIME_SECRET:
+        token = create_form_token(message.chat.id, user.id, thread_id, _RUNTIME_SECRET)
+        form_url = f"{_RUNTIME_WEBHOOK_BASE}/gadanie?t={token}"
+        if is_private:
+            buttons.append([InlineKeyboardButton(text="✨ Открыть анкету", web_app=WebAppInfo(url=form_url))])
+        else:
+            buttons.append([InlineKeyboardButton(text="✨ Открыть анкету", url=form_url)])
+    buttons.append([InlineKeyboardButton(text="❌ Отмена", callback_data=f"div_cancel:{user.id}")])
+    markup = InlineKeyboardMarkup(inline_keyboard=buttons)
+
+    if len(buttons) == 2:
+        prompt_text = (
+            "🔮 <b>Гадание и карта судьбы</b>\n"
+            "Нажми кнопку ниже, чтобы открыть вкладку для заполнения, "
+            "<b>или</b> просто ответь (reply) на это сообщение в формате:\n"
+            "<code>Имя ДД.ММ.ГГГГ</code>\n"
+            "<i>Например: Алина 15.04.2003</i>"
+        )
+    else:
+        prompt_text = (
+            "🔮 <b>Гадание и карта судьбы</b>\n"
+            "Ответь (reply) на это сообщение в формате:\n"
+            "<code>Имя ДД.ММ.ГГГГ</code>\n"
+            "<i>Например: Алина 15.04.2003</i>"
+        )
+
+    try:
+        sent = await message.reply(prompt_text, reply_markup=markup, disable_web_page_preview=True)
+    except TelegramAPIError as exc:
+        logger.error("Failed to send divination start in chat %s: %s", message.chat.id, exc)
+        return
+
+    await state.set_state(DivinationStates.waiting_info)
+    await state.update_data(
+        prompt_msg_id=sent.message_id,
+        started_at=time.time(),
+    )
+
+
+async def _deliver_divination_profile(
+    bot: Bot,
+    state: FSMContext,
+    chat_id: int,
+    user_id: int,
+    thread_id: int | None,
+    name: str,
+    birth_date_obj,
+    reply_to_message: Message | None = None,
+) -> tuple[bool, str]:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return False, "Не задан GEMINI_API_KEY в настройках бота."
+
+    profile = calculate_profile(name, birth_date_obj)
+
+    with suppress(Exception):
+        await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+
+    reading = await analyze_divination_profile(profile, api_key)
+
+    send_kwargs: dict = {"disable_web_page_preview": True}
+    if thread_id is not None:
+        send_kwargs["message_thread_id"] = thread_id
+
+    try:
+        if reply_to_message is not None:
+            card_msg = await reply_to_message.reply(reading, disable_web_page_preview=True)
+        else:
+            card_msg = await bot.send_message(chat_id=chat_id, text=reading, **send_kwargs)
+    except TelegramAPIError as exc:
+        logger.error("Failed to send divination profile to chat %s: %s", chat_id, exc)
+        return False, "Бот не смог отправить сообщение в этот чат (проверь права бота)."
+
+    mention = f'<a href="tg://user?id={user_id}">{html.escape(profile.name)}</a>'
+    q_text = (
+        f"🌙 {mention}, <b>теперь задай свой вопрос</b> "
+        "(про будущее, любовь, учёбу, деньги — что угодно).\n"
+        "<i>Ответь (reply) на это сообщение. Для отмены — /cancel.</i>"
+    )
+    q_msg: Message | None = None
+    try:
+        q_msg = await bot.send_message(
+            chat_id=chat_id,
+            text=q_text,
+            reply_markup=ForceReply(selective=True, input_field_placeholder="Задай свой вопрос..."),
+            **send_kwargs,
+        )
+    except TelegramAPIError as exc:
+        logger.warning("Failed to send ForceReply question prompt in chat %s: %s", chat_id, exc)
+
+    await state.set_state(DivinationStates.waiting_question)
+    await state.update_data(
+        profile=profile.to_dict(),
+        card_msg_id=card_msg.message_id,
+        question_prompt_id=q_msg.message_id if q_msg else card_msg.message_id,
+        started_at=time.time(),
+    )
+    return True, ""
+
+
+@router.callback_query(F.data.startswith("div_cancel:"))
+async def cb_div_cancel(query: CallbackQuery, state: FSMContext) -> None:
+    try:
+        owner_id = int((query.data or "").split(":", 1)[1])
+    except ValueError:
+        owner_id = 0
+    if query.from_user.id != owner_id:
+        await query.answer("Эта кнопка для того, кто запустил гадание.", show_alert=False)
+        return
+    await state.set_state(None)
+    await query.answer("Гадание отменено")
+    if query.message:
+        with suppress(TelegramAPIError):
+            await query.message.edit_reply_markup(reply_markup=None)
+
+
+@router.callback_query(F.data.startswith("div_again:"))
+async def cb_div_again(query: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    try:
+        owner_id = int((query.data or "").split(":", 1)[1])
+    except ValueError:
+        owner_id = 0
+    if query.from_user.id != owner_id:
+        await query.answer("Эта кнопка для того, кто гадал.", show_alert=False)
+        return
+    data = await state.get_data()
+    raw_profile = data.get("profile")
+    if not raw_profile or not query.message:
+        await query.answer("Сессия истекла — напиши «гадание» заново.", show_alert=True)
+        return
+    profile = DivinationProfile.from_dict(raw_profile)
+    await query.answer()
+    thread_id = (
+        query.message.message_thread_id
+        if getattr(query.message, "is_topic_message", False)
+        else None
+    )
+    send_kwargs: dict = {}
+    if thread_id is not None:
+        send_kwargs["message_thread_id"] = thread_id
+    mention = f'<a href="tg://user?id={owner_id}">{html.escape(profile.name)}</a>'
+    q_msg = await bot.send_message(
+        chat_id=query.message.chat.id,
+        text=f"🌙 {mention}, <b>задай следующий вопрос</b> (ответом на это сообщение):",
+        reply_markup=ForceReply(selective=True, input_field_placeholder="Задай свой вопрос..."),
+        **send_kwargs,
+    )
+    await state.set_state(DivinationStates.waiting_question)
+    await state.update_data(question_prompt_id=q_msg.message_id, started_at=time.time())
+
+
+@router.message(Command("gadanie", "taro", "fortune"))
+async def cmd_gadanie(message: Message, state: FSMContext) -> None:
+    logger.info("Trigger=gadanie_cmd chat=%s (%s)", message.chat.id, message.chat.type)
+    await _start_divination(message, state)
 
 
 @router.message(Command("check", "pravda"))
@@ -301,8 +526,156 @@ async def cmd_joke(message: Message, bot: Bot) -> None:
     await _handle_joke(message, bot, inline_text)
 
 
+async def _try_handle_divination_state(
+    message: Message,
+    bot: Bot,
+    state: FSMContext,
+    text: str,
+    bot_username: str | None,
+) -> bool:
+    """Returns True if the message was consumed by an active divination state."""
+    cur_state = await state.get_state()
+    if cur_state is None:
+        return False
+
+    data = await state.get_data()
+    started_at = float(data.get("started_at", 0))
+    if started_at and (time.time() - started_at) > DIVINATION_TTL_SECONDS:
+        await state.set_state(None)
+        return False
+
+    if text.strip().lower() in ("отмена", "отменить", "стоп", "cancel"):
+        await state.set_state(None)
+        await _safe_reply(message, "❌ Гадание отменено.")
+        return True
+
+    is_private = message.chat.type == ChatType.PRIVATE
+    replied = message.reply_to_message
+    replied_id = replied.message_id if replied else None
+    mentioned = bool(
+        bot_username and re.search(rf"@{re.escape(bot_username)}\b", text, flags=re.IGNORECASE)
+    )
+    cleaned = _strip_mention(text, bot_username)
+    thread_id = message.message_thread_id if getattr(message, "is_topic_message", False) else None
+    user_id = message.from_user.id if message.from_user else 0
+
+    if cur_state == DivinationStates.waiting_info.state:
+        is_reply_to_prompt = replied_id is not None and replied_id == data.get("prompt_msg_id")
+        name, bdate = parse_name_and_date(cleaned)
+        if bdate and name:
+            ok, err = await _deliver_divination_profile(
+                bot, state, message.chat.id, user_id, thread_id, name, bdate, reply_to_message=message
+            )
+            if not ok and err:
+                await _safe_reply(message, f"⚠️ {html.escape(err)}")
+            return True
+        if bdate and not name:
+            await state.set_state(DivinationStates.waiting_name)
+            await state.update_data(birth_date=bdate.isoformat(), started_at=time.time())
+            sent = await message.reply(
+                f"Дата <b>{bdate.strftime('%d.%m.%Y')}</b> принята! Теперь напиши своё <b>имя</b>:",
+                reply_markup=ForceReply(selective=True, input_field_placeholder="Например: Алина"),
+            )
+            await state.update_data(prompt_msg_id=sent.message_id)
+            return True
+        if is_private or is_reply_to_prompt:
+            if 1 <= len(cleaned) <= 40 and any(ch.isalpha() for ch in cleaned):
+                await state.set_state(DivinationStates.waiting_date)
+                await state.update_data(name=cleaned, started_at=time.time())
+                sent = await message.reply(
+                    f"Отлично, <b>{html.escape(cleaned)}</b>! Теперь введи <b>дату рождения</b> "
+                    "(например: <code>15.04.2003</code>):",
+                    reply_markup=ForceReply(selective=True, input_field_placeholder="15.04.2003"),
+                )
+                await state.update_data(prompt_msg_id=sent.message_id)
+                return True
+            await _safe_reply(
+                message,
+                "Напиши в формате <code>Имя ДД.ММ.ГГГГ</code> (например: <code>Алина 15.04.2003</code>) "
+                "или нажми /cancel.",
+            )
+            return True
+        return False
+
+    if cur_state == DivinationStates.waiting_date.state:
+        is_reply_to_prompt = replied_id is not None and replied_id == data.get("prompt_msg_id")
+        bdate = parse_birth_date(cleaned)
+        if bdate:
+            name = data.get("name") or _get_author_name(message) or "Друг"
+            ok, err = await _deliver_divination_profile(
+                bot, state, message.chat.id, user_id, thread_id, name, bdate, reply_to_message=message
+            )
+            if not ok and err:
+                await _safe_reply(message, f"⚠️ {html.escape(err)}")
+            return True
+        if is_private or is_reply_to_prompt:
+            await _safe_reply(message, "Не понял дату. Введи в формате <code>ДД.ММ.ГГГГ</code> (например: <code>15.04.2003</code>).")
+            return True
+        return False
+
+    if cur_state == DivinationStates.waiting_name.state:
+        is_reply_to_prompt = replied_id is not None and replied_id == data.get("prompt_msg_id")
+        if is_private or is_reply_to_prompt:
+            if 1 <= len(cleaned) <= 60 and any(ch.isalpha() for ch in cleaned):
+                from datetime import date as _date
+                bdate = _date.fromisoformat(data["birth_date"])
+                ok, err = await _deliver_divination_profile(
+                    bot, state, message.chat.id, user_id, thread_id, cleaned, bdate, reply_to_message=message
+                )
+                if not ok and err:
+                    await _safe_reply(message, f"⚠️ {html.escape(err)}")
+                return True
+            await _safe_reply(message, "Напиши своё имя (буквами) или /cancel.")
+            return True
+        return False
+
+    if cur_state == DivinationStates.waiting_question.state:
+        expected_ids = {data.get("question_prompt_id"), data.get("card_msg_id")}
+        is_reply_to_prompt = replied_id is not None and replied_id in expected_ids
+        if not (is_private or is_reply_to_prompt or mentioned):
+            return False
+
+        raw_profile = data.get("profile")
+        if not raw_profile:
+            await state.set_state(None)
+            return False
+
+        if len(cleaned) < 2:
+            await _safe_reply(message, "Напиши свой вопрос (например: <i>«Что меня ждёт в этом месяце?»</i>).")
+            return True
+
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            await _safe_reply(message, "⚠️ Не задан <code>GEMINI_API_KEY</code> в настройках бота.")
+            return True
+
+        profile = DivinationProfile.from_dict(raw_profile)
+        logger.info("Trigger=gadanie_question chat=%s (%s)", message.chat.id, message.chat.type)
+        with suppress(Exception):
+            await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+
+        answer = await answer_divination_question(profile, cleaned, api_key)
+        # Keep profile in FSM data for "ask another question", clear active state
+        await state.set_state(None)
+
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔁 Задать ещё вопрос", callback_data=f"div_again:{user_id}")]
+            ]
+        )
+        try:
+            await message.reply(answer, reply_markup=markup, disable_web_page_preview=True)
+        except TelegramAPIError as exc:
+            logger.error("Failed to send divination answer in chat %s: %s", message.chat.id, exc)
+            with suppress(TelegramAPIError):
+                await message.answer(answer, reply_markup=markup, disable_web_page_preview=True)
+        return True
+
+    return False
+
+
 @router.message(F.text | F.caption)
-async def on_message(message: Message, bot: Bot) -> None:
+async def on_message(message: Message, bot: Bot, state: FSMContext) -> None:
     user = message.from_user
     if user and user.is_bot and user.id != ANONYMOUS_ADMIN_ID:
         return
@@ -312,6 +685,15 @@ async def on_message(message: Message, bot: Bot) -> None:
         return
 
     me = await bot.me()
+
+    if is_divination_trigger(text, me.username):
+        logger.info("Trigger=gadanie chat=%s (%s)", message.chat.id, message.chat.type)
+        await _start_divination(message, state)
+        return
+
+    if await _try_handle_divination_state(message, bot, state, text, me.username):
+        return
+
     is_private = message.chat.type == ChatType.PRIVATE
     has_reply = bool(_get_real_reply(message))
 
@@ -338,6 +720,63 @@ async def health_handler(_request: web.Request) -> web.Response:
     return web.Response(text="OK", status=200)
 
 
+async def gadanie_page_handler(_request: web.Request) -> web.Response:
+    return web.Response(text=DIVINATION_HTML, content_type="text/html", charset="utf-8")
+
+
+async def gadanie_api_handler(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Неверный формат запроса."}, status=400)
+
+    token = str(body.get("token", "")).strip()
+    name = str(body.get("name", "")).strip()[:60]
+    raw_date = str(body.get("birth_date", "")).strip()
+
+    info = verify_form_token(token, _RUNTIME_SECRET) if _RUNTIME_SECRET else None
+    if not info:
+        return web.json_response(
+            {"ok": False, "error": "Ссылка устарела. Напиши «гадание» в чате ещё раз."},
+            status=400,
+        )
+    if not name or not any(ch.isalpha() for ch in name):
+        return web.json_response({"ok": False, "error": "Введи корректное имя."}, status=400)
+
+    bdate = parse_birth_date(raw_date)
+    if not bdate:
+        return web.json_response(
+            {"ok": False, "error": "Неверная дата рождения. Используй формат ДД.ММ.ГГГГ."},
+            status=400,
+        )
+
+    bot: Bot = request.app["bot"]
+    dp: Dispatcher = request.app["dp"]
+    state = FSMContext(
+        storage=dp.storage,
+        key=StorageKey(
+            bot_id=bot.id,
+            chat_id=info["chat_id"],
+            user_id=info["user_id"],
+            thread_id=info["thread_id"],
+        ),
+    )
+
+    logger.info("Trigger=gadanie_form chat=%s user=%s", info["chat_id"], info["user_id"])
+    ok, err = await _deliver_divination_profile(
+        bot=bot,
+        state=state,
+        chat_id=info["chat_id"],
+        user_id=info["user_id"],
+        thread_id=info["thread_id"],
+        name=name,
+        birth_date_obj=bdate,
+    )
+    if not ok:
+        return web.json_response({"ok": False, "error": err}, status=500)
+    return web.json_response({"ok": True})
+
+
 def _webhook_secret(bot_token: str) -> str:
     custom = os.getenv("WEBHOOK_SECRET", "").strip()
     if custom:
@@ -346,6 +785,8 @@ def _webhook_secret(bot_token: str) -> str:
 
 
 async def run() -> None:
+    global _RUNTIME_WEBHOOK_BASE, _RUNTIME_SECRET
+
     bot_token = os.getenv("BOT_TOKEN", "").strip()
     if not bot_token:
         raise RuntimeError("BOT_TOKEN не задан в .env или переменных окружения!")
@@ -354,27 +795,34 @@ async def run() -> None:
         token=bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    dp = Dispatcher()
+    dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
 
     webhook_base = (
         os.getenv("WEBHOOK_URL", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip()
     ).rstrip("/")
+    secret = _webhook_secret(bot_token)
+    _RUNTIME_WEBHOOK_BASE = webhook_base
+    _RUNTIME_SECRET = secret
     port = int(os.getenv("PORT", "10000"))
 
     app = web.Application()
+    app["bot"] = bot
+    app["dp"] = dp
     app.router.add_get("/", health_handler)
     app.router.add_get("/health", health_handler)
+    app.router.add_get("/gadanie", gadanie_page_handler)
+    app.router.add_post("/api/gadanie", gadanie_api_handler)
 
     if webhook_base:
         webhook_url = f"{webhook_base}{WEBHOOK_PATH}"
-        secret = _webhook_secret(bot_token)
 
         async def on_startup(_app: web.Application) -> None:
             await bot.set_webhook(
                 url=webhook_url,
                 secret_token=secret,
                 drop_pending_updates=False,
+                allowed_updates=["message", "callback_query"],
             )
             logger.info("Webhook установлен: %s", webhook_url)
 

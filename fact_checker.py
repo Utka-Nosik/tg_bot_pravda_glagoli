@@ -125,6 +125,7 @@ async def _call_gemini(
     parts: list[dict],
     use_search: bool,
     temperature: float = 0.2,
+    max_output_tokens: int = 350,
 ) -> tuple[str | None, int | None, str]:
     url = f"{GEMINI_BASE_URL}/{model}:generateContent"
     headers = {
@@ -135,7 +136,7 @@ async def _call_gemini(
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
             "temperature": temperature,
-            "maxOutputTokens": 350,
+            "maxOutputTokens": max_output_tokens,
         },
     }
     if use_search:

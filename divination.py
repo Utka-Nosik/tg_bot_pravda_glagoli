@@ -1,0 +1,688 @@
+"""
+Numerology, Zodiac, Chinese calendar, and 22 Major Arcana Tarot calculations,
+plus Gemini-powered reading helpers and the HTML form for Telegram bots.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import html
+import json
+import logging
+import random
+import re
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from typing import Iterable
+
+import aiohttp
+
+from fact_checker import _call_gemini, get_models
+
+logger = logging.getLogger(__name__)
+
+# (start_month, start_day, end_month, end_day, emoji, name, element, quality, planet, traits)
+ZODIAC_SIGNS = [
+    (12, 22, 1, 19, "♑", "Козерог", "Земля", "Кардинальный", "Сатурн", "стойкость, амбиции, стратегия, скрытая глубина"),
+    (1, 20, 2, 18, "♒", "Водолей", "Воздух", "Фиксированный", "Уран", "независимость, нестандартный ум, свобода, интуиция будущего"),
+    (2, 19, 3, 20, "♓", "Рыбы", "Вода", "Мутабельный", "Нептун", "эмпатия, воображение, тонкое чутьё, творческая натура"),
+    (3, 21, 4, 19, "♈", "Овен", "Огонь", "Кардинальный", "Марс", "смелость, импульс, лидерство, прямолинейность"),
+    (4, 20, 5, 20, "♉", "Телец", "Земля", "Фиксированный", "Венера", "упорство, вкус к жизни, верность, практичность"),
+    (5, 21, 6, 20, "♊", "Близнецы", "Воздух", "Мутабельный", "Меркурий", "живой ум, адаптивность, любопытство, харизма в общении"),
+    (6, 21, 7, 22, "♋", "Рак", "Вода", "Кардинальный", "Луна", "преданность, сильная интуиция, забота, защита своих"),
+    (7, 23, 8, 22, "♌", "Лев", "Огонь", "Фиксированный", "Солнце", "магнетизм, щедрость, гордость, яркая энергия"),
+    (8, 23, 9, 22, "♍", "Дева", "Земля", "Мутабельный", "Меркурий", "внимательность к деталям, аналитика, надёжность, перфекционизм"),
+    (9, 23, 10, 22, "♎", "Весы", "Воздух", "Кардинальный", "Венера", "дипломатия, чувство баланса, эстетика, обаяние"),
+    (10, 23, 11, 21, "♏", "Скорпион", "Вода", "Фиксированный", "Плутон", "интенсивность, проницательность, сила воли, трансформация"),
+    (11, 22, 12, 21, "♐", "Стрелец", "Огонь", "Мутабельный", "Юпитер", "оптимизм, тяга к приключениям, честность, масштаб мысли"),
+]
+
+CHINESE_ANIMALS = [
+    ("🐀", "Крыса"),
+    ("🐂", "Бык"),
+    ("🐅", "Тигр"),
+    ("🐇", "Кролик"),
+    ("🐉", "Дракон"),
+    ("🐍", "Змея"),
+    ("🐎", "Лошадь"),
+    ("🐐", "Коза"),
+    ("🐒", "Обезьяна"),
+    ("🐓", "Петух"),
+    ("🐕", "Собака"),
+    ("🐖", "Свинья"),
+]
+
+# Last digit of year -> Eastern element
+CHINESE_ELEMENTS = {
+    0: "Металл", 1: "Металл",
+    2: "Вода", 3: "Вода",
+    4: "Дерево", 5: "Дерево",
+    6: "Огонь", 7: "Огонь",
+    8: "Земля", 9: "Земля",
+}
+
+# Pythagorean letter mapping (Russian + Kazakh + Latin)
+LETTER_VALUES: dict[str, int] = {}
+for _idx, _ch in enumerate("АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"):
+    LETTER_VALUES[_ch] = (_idx % 9) + 1
+for _idx, _ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+    LETTER_VALUES[_ch] = (_idx % 9) + 1
+LETTER_VALUES.update({
+    "Ә": 1, "Ғ": 4, "Қ": 3, "Ң": 6, "Ө": 7, "Ұ": 3, "Ү": 3, "Һ": 5, "І": 1,
+})
+
+NUMEROLOGY_MEANINGS: dict[int, str] = {
+    1: "Лидер, первопроходец, независимость и инициатива",
+    2: "Дипломат, партнёрство, чуткость и гармония",
+    3: "Творец, самовыражение, оптимизм и харизма",
+    4: "Строитель, порядок, надёжность и упорный труд",
+    5: "Искатель свободы, перемены, драйв и гибкость",
+    6: "Хранитель, забота, ответственность и эстетика",
+    7: "Мыслитель, поиск истины, интуиция и глубина",
+    8: "Стратег, сила, амбиции и материальный успех",
+    9: "Гуманист, мудрость, масштаб и завершение циклов",
+    11: "Мастер-число: сильная интуиция, вдохновение и озарения",
+    22: "Мастер-число: архитектор больших идей и реальных дел",
+    33: "Мастер-число: наставник, сострадание и влияние на людей",
+}
+
+# 22 Major Arcana (Destiny Matrix: 1..22, where 22 corresponds to 0 The Fool)
+MAJOR_ARCANA: dict[int, tuple[str, str, str, str]] = {
+    1: ("I", "Маг", "сила воли, идеи, умение воплощать задуманное", "сомнения в себе или распыление сил"),
+    2: ("II", "Верховная Жрица", "интуиция, тайные знания, дипломатия, наблюдательность", "скрытность и колебания"),
+    3: ("III", "Императрица", "изобилие, творчество, забота, притягательность", "гиперопека и желание всё контролировать"),
+    4: ("IV", "Император", "структура, власть, защита, чёткие границы", "упрямство и чрезмерная жёсткость"),
+    5: ("V", "Иерофант", "мудрость, обучение, традиции, наставничество", "догматизм и поучения"),
+    6: ("VI", "Влюблённые", "выбор сердцем, притяжение, гармония, красота", "нерешительность и поиск идеала"),
+    7: ("VII", "Колесница", "прорыв, победа, движение, целеустремлённость", "спешка и желание всё продавить"),
+    8: ("VIII", "Справедливость", "честность, баланс, ясность ума, причина и следствие", "крайний критицизм и обида на несправедливость"),
+    9: ("IX", "Отшельник", "глубина, самодостаточность, мудрый поиск, фокус", "замкнутость и уход от людей"),
+    10: ("X", "Колесо Фортуны", "удача, поток, внезапные повороты, цикличность", "зависимость от настроения и страх перемен"),
+    11: ("XI", "Сила", "внутренняя мощь, выносливость, мягкое влияние, страсть", "перегорание и резкие вспышки"),
+    12: ("XII", "Повешенный", "нестандартный взгляд, эмпатия, переосмысление", "жертвенность и зависание в паузах"),
+    13: ("XIII", "Смерть (Трансформация)", "обновление, смелость закрывать старое, возрождение", "резкость и страх отпускать"),
+    14: ("XIV", "Умеренность", "алхимия баланса, терпение, тонкий вкус, исцеление", "крайности и нетерпеливость"),
+    15: ("XV", "Дьявол", "харизма, магнетизм, амбиции, видение людей насквозь", "соблазны, ревность и манипуляции"),
+    16: ("XVI", "Башня", "мощное пробуждение, снос лишнего, честность с собой", "внезапные бури и упрямство перед переменами"),
+    17: ("XVII", "Звезда", "вдохновение, талант, надежда, заметность", "неверие в себя и отрыв от земли"),
+    18: ("XVIII", "Луна", "магия воображения, сильные сны, притягательная загадка", "тревожность и иллюзии"),
+    19: ("XIX", "Солнце", "радость, успех, тепло, лидерство и масштаб", "выгорание и желание нравиться всем"),
+    20: ("XX", "Суд", "зов призвания, ясновидение, обновление рода и связей", "застревание в прошлом и самокритика"),
+    21: ("XXI", "Мир", "свобода, широкий кругозор, гармония, большие горизонты", "боязнь выйти за привычные рамки"),
+    22: ("XXII", "Шут", "лёгкость, спонтанность, свежий старт, свобода духа", "безрассудство и бегство от ответственности"),
+}
+
+DATE_RE = re.compile(r"\b(\d{1,2})[./\-](\d{1,2})[./\-](\d{4})\b")
+ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+
+
+@dataclass
+class DivinationProfile:
+    name: str
+    birth_date: date
+    zodiac_emoji: str
+    zodiac_name: str
+    zodiac_element: str
+    zodiac_quality: str
+    zodiac_planet: str
+    zodiac_traits: str
+    chinese_emoji: str
+    chinese_animal: str
+    chinese_element: str
+    life_path: int
+    birthday_number: int
+    name_number: int | None
+    personal_year: int
+    current_year: int
+    arcana_personality: int  # by day of birth
+    arcana_soul: int         # by birth month
+    arcana_destiny: int      # by full birth date
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "birth_date": self.birth_date.isoformat(),
+            "zodiac_emoji": self.zodiac_emoji,
+            "zodiac_name": self.zodiac_name,
+            "zodiac_element": self.zodiac_element,
+            "zodiac_quality": self.zodiac_quality,
+            "zodiac_planet": self.zodiac_planet,
+            "zodiac_traits": self.zodiac_traits,
+            "chinese_emoji": self.chinese_emoji,
+            "chinese_animal": self.chinese_animal,
+            "chinese_element": self.chinese_element,
+            "life_path": self.life_path,
+            "birthday_number": self.birthday_number,
+            "name_number": self.name_number,
+            "personal_year": self.personal_year,
+            "current_year": self.current_year,
+            "arcana_personality": self.arcana_personality,
+            "arcana_soul": self.arcana_soul,
+            "arcana_destiny": self.arcana_destiny,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "DivinationProfile":
+        copy = dict(data)
+        copy["birth_date"] = date.fromisoformat(copy["birth_date"])
+        return cls(**copy)
+
+
+def _sum_digits(n: int) -> int:
+    return sum(int(ch) for ch in str(abs(n)) if ch.isdigit())
+
+
+def reduce_numerology(n: int, masters: tuple[int, ...] = (11, 22, 33)) -> int:
+    val = abs(n)
+    while val > 9 and val not in masters:
+        val = _sum_digits(val)
+    return val
+
+
+def reduce_arcana(n: int) -> int:
+    val = abs(n)
+    while val > 22:
+        val = _sum_digits(val)
+    return val if val >= 1 else 22
+
+
+def get_zodiac(day: int, month: int) -> tuple[str, str, str, str, str, str]:
+    for sm, sd, em, ed, emoji, name, element, quality, planet, traits in ZODIAC_SIGNS:
+        if sm == 12 and em == 1:
+            if (month == 12 and day >= sd) or (month == 1 and day <= ed):
+                return emoji, name, element, quality, planet, traits
+        elif (month == sm and day >= sd) or (month == em and day <= ed):
+            return emoji, name, element, quality, planet, traits
+    return "♑", "Козерог", "Земля", "Кардинальный", "Сатурн", ""
+
+
+def get_chinese_sign(year: int) -> tuple[str, str, str]:
+    emoji, animal = CHINESE_ANIMALS[(year - 4) % 12]
+    element = CHINESE_ELEMENTS[year % 10]
+    return emoji, animal, element
+
+
+def calc_name_number(name: str) -> int | None:
+    total = sum(LETTER_VALUES[ch] for ch in name.upper() if ch in LETTER_VALUES)
+    if total == 0:
+        return None
+    return reduce_numerology(total)
+
+
+def parse_birth_date(raw: str) -> date | None:
+    text = (raw or "").strip()
+    m = DATE_RE.search(text)
+    if m:
+        day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    else:
+        m2 = ISO_DATE_RE.search(text)
+        if not m2:
+            return None
+        year, month, day = int(m2.group(1)), int(m2.group(2)), int(m2.group(3))
+
+    today = datetime.now(timezone.utc).date()
+    if year < 1900 or year > today.year:
+        return None
+    try:
+        parsed = date(year, month, day)
+    except ValueError:
+        return None
+    if parsed > today:
+        return None
+    return parsed
+
+
+def parse_name_and_date(raw: str) -> tuple[str | None, date | None]:
+    """Extracts (name, birth_date) from text like 'Алина 15.04.2003' or '15.04.2003, Алина'."""
+    parsed_date = parse_birth_date(raw)
+    if not parsed_date:
+        return None, None
+    cleaned = DATE_RE.sub(" ", raw)
+    cleaned = ISO_DATE_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"[,;:\-–—]+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if len(cleaned) > 60:
+        cleaned = cleaned[:60].strip()
+    return (cleaned if cleaned else None), parsed_date
+
+
+def calculate_profile(name: str, birth_date: date, today: date | None = None) -> DivinationProfile:
+    now_date = today or datetime.now(timezone.utc).date()
+    d, m, y = birth_date.day, birth_date.month, birth_date.year
+
+    z_emoji, z_name, z_el, z_qual, z_planet, z_traits = get_zodiac(d, m)
+    c_emoji, c_animal, c_el = get_chinese_sign(y)
+
+    all_digits_sum = _sum_digits(d) + _sum_digits(m) + _sum_digits(y)
+    life_path = reduce_numerology(all_digits_sum)
+    birthday_number = reduce_numerology(d, masters=(11, 22))
+    name_number = calc_name_number(name)
+
+    personal_year = reduce_numerology(
+        _sum_digits(d) + _sum_digits(m) + _sum_digits(now_date.year),
+        masters=(11, 22),
+    )
+
+    arcana_personality = reduce_arcana(d)
+    arcana_soul = reduce_arcana(m)
+    arcana_destiny = reduce_arcana(all_digits_sum)
+
+    return DivinationProfile(
+        name=name.strip()[:60],
+        birth_date=birth_date,
+        zodiac_emoji=z_emoji,
+        zodiac_name=z_name,
+        zodiac_element=z_el,
+        zodiac_quality=z_qual,
+        zodiac_planet=z_planet,
+        zodiac_traits=z_traits,
+        chinese_emoji=c_emoji,
+        chinese_animal=c_animal,
+        chinese_element=c_el,
+        life_path=life_path,
+        birthday_number=birthday_number,
+        name_number=name_number,
+        personal_year=personal_year,
+        current_year=now_date.year,
+        arcana_personality=arcana_personality,
+        arcana_soul=arcana_soul,
+        arcana_destiny=arcana_destiny,
+    )
+
+
+def format_arcana(num: int) -> str:
+    roman, title, _, _ = MAJOR_ARCANA[num]
+    return f"{roman} — {title} ({num})"
+
+
+def format_profile_header(p: DivinationProfile) -> str:
+    bdate = p.birth_date.strftime("%d.%m.%Y")
+    name_num_line = f"\n• Число имени: <b>{p.name_number}</b>" if p.name_number is not None else ""
+    return (
+        f"🔮 <b>Карта судьбы: {html.escape(p.name)}</b> ({bdate})\n\n"
+        f"{p.zodiac_emoji} <b>Знак:</b> {p.zodiac_name} ({p.zodiac_element}, управитель — {p.zodiac_planet})\n"
+        f"{p.chinese_emoji} <b>Восточный год:</b> {p.chinese_animal} ({p.chinese_element})\n\n"
+        f"🔢 <b>Нумерология:</b>\n"
+        f"• Число жизненного пути: <b>{p.life_path}</b>\n"
+        f"• Число дня рождения: <b>{p.birthday_number}</b>{name_num_line}\n"
+        f"• Персональный год ({p.current_year}): <b>{p.personal_year}</b>\n\n"
+        f"🃏 <b>Старшие Арканы Таро:</b>\n"
+        f"• Аркан личности: <b>{format_arcana(p.arcana_personality)}</b>\n"
+        f"• Аркан души: <b>{format_arcana(p.arcana_soul)}</b>\n"
+        f"• Аркан судьбы: <b>{format_arcana(p.arcana_destiny)}</b>"
+    )
+
+
+def _profile_context_for_prompt(p: DivinationProfile) -> str:
+    ap = MAJOR_ARCANA[p.arcana_personality]
+    as_ = MAJOR_ARCANA[p.arcana_soul]
+    ad = MAJOR_ARCANA[p.arcana_destiny]
+    name_part = (
+        f"Число имени: {p.name_number} ({NUMEROLOGY_MEANINGS.get(p.name_number, '')}).\n"
+        if p.name_number is not None
+        else ""
+    )
+    return (
+        f"Имя: {p.name}\n"
+        f"Дата рождения: {p.birth_date.strftime('%d.%m.%Y')}\n"
+        f"Знак зодиака: {p.zodiac_name} (стихия: {p.zodiac_element}, крест: {p.zodiac_quality}, "
+        f"планета: {p.zodiac_planet}; черты: {p.zodiac_traits}).\n"
+        f"Восточный календарь: {p.chinese_animal}, стихия {p.chinese_element}.\n"
+        f"Число жизненного пути: {p.life_path} ({NUMEROLOGY_MEANINGS.get(p.life_path, '')}).\n"
+        f"Число дня рождения: {p.birthday_number} ({NUMEROLOGY_MEANINGS.get(p.birthday_number, '')}).\n"
+        f"{name_part}"
+        f"Персональный год ({p.current_year}): {p.personal_year} ({NUMEROLOGY_MEANINGS.get(p.personal_year, '')}).\n"
+        f"Аркан личности: {ap[0]} {ap[1]} — плюс: {ap[2]}; тень: {ap[3]}.\n"
+        f"Аркан души: {as_[0]} {as_[1]} — плюс: {as_[2]}; тень: {as_[3]}.\n"
+        f"Аркан судьбы: {ad[0]} {ad[1]} — плюс: {ad[2]}; тень: {ad[3]}."
+    )
+
+
+async def _generate_text(
+    prompt: str,
+    api_key: str,
+    temperature: float = 0.85,
+    models: Iterable[str] | None = None,
+) -> tuple[str | None, bool]:
+    """Returns (text_or_none, saw_rate_limit)."""
+    parts = [{"text": prompt}]
+    model_list = list(models) if models is not None else get_models()
+    saw_rate_limit = False
+
+    async with aiohttp.ClientSession() as session:
+        for model in model_list:
+            text, status, err = await _call_gemini(
+                session,
+                api_key,
+                model,
+                parts,
+                use_search=False,
+                temperature=temperature,
+                max_output_tokens=700,
+            )
+            if text:
+                logger.info("Divination generated with %s", model)
+                return text.strip(), False
+            logger.warning("Gemini divination %s failed [%s]: %s", model, status, err)
+            if status == 429:
+                saw_rate_limit = True
+            if status == 401 or status is None:
+                break
+    return None, saw_rate_limit
+
+
+async def analyze_divination_profile(profile: DivinationProfile, api_key: str) -> str:
+    """Returns HTML-formatted Telegram message with exact calculations + Gemini character reading."""
+    header = format_profile_header(profile)
+    ctx = _profile_context_for_prompt(profile)
+    prompt = (
+        "Ты — опытный, харизматичный таролог, астролог и нумеролог.\n"
+        "Перед тобой ТОЧНО рассчитанные данные человека:\n"
+        f"{ctx}\n\n"
+        "Сделай живой, глубокий и цепляющий разбор характера человека на русском языке "
+        "(обращайся к нему на «ты», используй его имя). Соедини воедино знак зодиака, арканы и числа — "
+        "не перечисляй цифры списком заново, они уже показаны выше.\n\n"
+        "Правила:\n"
+        "- Ровно 4–6 выразительных предложений: главный характер и сильная сторона, скрытая черта/слабость, "
+        "как человек ведёт себя с людьми и что даёт ему удачу в этом году.\n"
+        "- Атмосферно, с лёгкой мистикой, но без канцелярита и пустых клише.\n"
+        "- Без Markdown (никаких **, *, #, `).\n"
+        "- Без мрачных пророчеств, пугалок, медицинских или юридических советов."
+    )
+    text, saw_429 = await _generate_text(prompt, api_key, temperature=0.8)
+    if text:
+        if len(text) > 1500:
+            text = text[:1497] + "..."
+        return f"{header}\n\n✨ <b>Твой характер:</b>\n{html.escape(text)}"
+
+    if saw_429:
+        fallback = "⏳ Сейчас превышен лимит запросов к нейросети — числа и арканы рассчитаны выше, а подробный разбор попробуй через минуту."
+    else:
+        fallback = "Нейросеть сейчас не ответила, но твои числа и арканы уже рассчитаны выше."
+    return f"{header}\n\n{fallback}"
+
+
+async def answer_divination_question(
+    profile: DivinationProfile,
+    question: str,
+    api_key: str,
+) -> str:
+    """Draws a random Major Arcana card and answers the user's question based on their profile."""
+    card_num = random.randint(1, 22)
+    roman, title, plus, shadow = MAJOR_ARCANA[card_num]
+    today_str = datetime.now(timezone.utc).strftime("%d.%m.%Y")
+    ctx = _profile_context_for_prompt(profile)
+
+    prompt = (
+        f"Ты — опытный, атмосферный таролог и нумеролог. Сегодня: {today_str}.\n"
+        "Данные вопрошающего:\n"
+        f"{ctx}\n\n"
+        f"На вопрос выпала карта дня: {roman} — {title} (свет: {plus}; тень: {shadow}).\n"
+        f"Вопрос человека: {question.strip()}\n\n"
+        "Дай атмосферный, яркий и осмысленный ответ на этот вопрос на том же языке, на котором задан вопрос "
+        "(по умолчанию — на русском). Обращайся к человеку на «ты» по имени. Опирайся на выпавшую карту, "
+        "его арканы и персональный год.\n\n"
+        "Правила:\n"
+        "- Ровно 4–6 предложений: чёткий образный прогноз/ответ на вопрос + практичный совет, на что обратить внимание.\n"
+        "- В конце добавь короткую тёплую фразу в духе, что карты показывают направление, а выбор остаётся за тобой.\n"
+        "- Без Markdown (никаких **, *, #, `).\n"
+        "- Без пугающих предсказаний (смерть, болезни, катастрофы) и без опасных медицинских/финансовых советов."
+    )
+
+    header = (
+        f"🔮 <b>Ответ для {html.escape(profile.name)}</b>\n"
+        f"🃏 <b>Выпавшая карта:</b> {roman} — {title} ({card_num})"
+    )
+    text, saw_429 = await _generate_text(prompt, api_key, temperature=0.85)
+    if text:
+        if len(text) > 1600:
+            text = text[:1597] + "..."
+        return f"{header}\n\n{html.escape(text)}"
+
+    if saw_429:
+        return f"{header}\n\n⏳ Превышен лимит запросов к нейросети — задай вопрос снова через минуту."
+    return f"{header}\n\nНейросеть временно не ответила — попробуй отправить вопрос ещё раз."
+
+
+# ---- Signed tokens for the web form ----
+
+def create_form_token(
+    chat_id: int,
+    user_id: int,
+    thread_id: int | None,
+    secret: str,
+    ttl_seconds: int = 1800,
+) -> str:
+    payload = {
+        "c": chat_id,
+        "u": user_id,
+        "t": thread_id,
+        "e": int(time.time()) + ttl_seconds,
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(secret.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()[:24]
+    return f"{b64}.{sig}"
+
+
+def verify_form_token(token: str, secret: str) -> dict | None:
+    try:
+        b64, sig = token.strip().split(".", 1)
+    except ValueError:
+        return None
+    expected = hmac.new(secret.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()[:24]
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        pad = "=" * (-len(b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
+        if int(data.get("e", 0)) < int(time.time()):
+            return None
+        return {
+            "chat_id": int(data["c"]),
+            "user_id": int(data["u"]),
+            "thread_id": int(data["t"]) if data.get("t") is not None else None,
+        }
+    except Exception:
+        return None
+
+
+DIVINATION_HTML = """<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Гадание — Анкета</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg1: #0d0b1a;
+      --bg2: #1c1338;
+      --card: rgba(28, 20, 56, 0.88);
+      --border: rgba(212, 175, 55, 0.35);
+      --gold: #f0c96a;
+      --gold2: #c9963b;
+      --text: #f4f1ff;
+      --muted: #b5a9d6;
+      --err: #ff7b8a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(circle at 20% 15%, rgba(138, 79, 255, 0.25), transparent 45%),
+        radial-gradient(circle at 80% 85%, rgba(240, 201, 106, 0.16), transparent 45%),
+        linear-gradient(160deg, var(--bg1), var(--bg2));
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 28px 24px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(10px);
+    }
+    .icon {
+      font-size: 42px;
+      text-align: center;
+      margin-bottom: 6px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 22px;
+      text-align: center;
+      color: var(--gold);
+      letter-spacing: 0.4px;
+    }
+    p.sub {
+      margin: 0 0 22px;
+      font-size: 13.5px;
+      text-align: center;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+    label {
+      display: block;
+      font-size: 13px;
+      color: var(--gold);
+      margin-bottom: 6px;
+      font-weight: 600;
+    }
+    input {
+      width: 100%;
+      padding: 13px 14px;
+      border-radius: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(10, 8, 22, 0.72);
+      color: var(--text);
+      font-size: 16px;
+      outline: none;
+      margin-bottom: 16px;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+    input:focus {
+      border-color: var(--gold);
+      box-shadow: 0 0 0 3px rgba(240, 201, 106, 0.18);
+    }
+    button {
+      width: 100%;
+      padding: 14px;
+      border: none;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--gold), var(--gold2));
+      color: #161026;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+      margin-top: 4px;
+      transition: transform 0.1s, opacity 0.2s;
+    }
+    button:active { transform: scale(0.985); }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .msg {
+      margin-top: 14px;
+      font-size: 14px;
+      text-align: center;
+      line-height: 1.45;
+      min-height: 20px;
+    }
+    .msg.err { color: var(--err); }
+    .msg.ok { color: #9cf5b8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🔮</div>
+    <h1>Карта судьбы</h1>
+    <p class="sub">Введи имя и дату рождения — бот рассчитает знак зодиака, нумерологию, арканы Таро и разберёт твой характер.</p>
+    <form id="form">
+      <label for="name">Имя</label>
+      <input id="name" name="name" type="text" placeholder="Например: Алина" maxlength="60" autocomplete="given-name" required />
+
+      <label for="bdate">Дата рождения (ДД.ММ.ГГГГ)</label>
+      <input id="bdate" name="bdate" type="text" inputmode="numeric" placeholder="15.04.2003" maxlength="10" required />
+
+      <button id="btn" type="submit">✨ Рассчитать аркан</button>
+      <div id="msg" class="msg"></div>
+    </form>
+  </div>
+  <script>
+    if (window.Telegram && Telegram.WebApp) {
+      try { Telegram.WebApp.ready(); Telegram.WebApp.expand(); } catch (e) {}
+    }
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("t") || "";
+    const form = document.getElementById("form");
+    const bdate = document.getElementById("bdate");
+    const btn = document.getElementById("btn");
+    const msg = document.getElementById("msg");
+
+    bdate.addEventListener("input", () => {
+      let digits = bdate.value.replace(/\\D/g, "").slice(0, 8);
+      if (digits.length > 4) bdate.value = digits.slice(0,2) + "." + digits.slice(2,4) + "." + digits.slice(4);
+      else if (digits.length > 2) bdate.value = digits.slice(0,2) + "." + digits.slice(2);
+      else bdate.value = digits;
+    });
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      msg.className = "msg";
+      msg.textContent = "";
+      const name = document.getElementById("name").value.trim();
+      const birth_date = bdate.value.trim();
+      if (!name || birth_date.length < 8) {
+        msg.className = "msg err";
+        msg.textContent = "Заполни имя и дату рождения в формате ДД.ММ.ГГГГ.";
+        return;
+      }
+      if (!token) {
+        msg.className = "msg err";
+        msg.textContent = "Ссылка устарела. Напиши «гадание» в чате ещё раз.";
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "🔮 Раскладываю арканы...";
+      try {
+        const resp = await fetch("/api/gadanie", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token, name, birth_date }),
+        });
+        const data = await resp.json();
+        if (resp.ok && data.ok) {
+          msg.className = "msg ok";
+          msg.textContent = "✨ Готово! Разбор отправлен в чат — вернись туда и задай свой вопрос.";
+          btn.textContent = "✅ Отправлено в чат";
+          setTimeout(() => {
+            if (window.Telegram && Telegram.WebApp && Telegram.WebApp.close) {
+              try { Telegram.WebApp.close(); } catch (e) {}
+            }
+          }, 900);
+        } else {
+          msg.className = "msg err";
+          msg.textContent = data.error || "Ошибка. Попробуй ещё раз.";
+          btn.disabled = false;
+          btn.textContent = "✨ Рассчитать аркан";
+        }
+      } catch (err) {
+        msg.className = "msg err";
+        msg.textContent = "Не удалось связаться с сервером. Попробуй ещё раз.";
+        btn.disabled = false;
+        btn.textContent = "✨ Рассчитать аркан";
+      }
+    });
+  </script>
+</body>
+</html>
+"""
