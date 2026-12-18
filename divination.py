@@ -378,18 +378,16 @@ async def analyze_divination_profile(profile: DivinationProfile, api_key: str) -
     header = format_profile_header(profile)
     ctx = _profile_context_for_prompt(profile)
     prompt = (
-        "Ты — опытный, харизматичный таролог, астролог и нумеролог.\n"
+        "Ты — таролог, астролог и нумеролог.\n"
         "Перед тобой ТОЧНО рассчитанные данные человека:\n"
         f"{ctx}\n\n"
-        "Сделай живой, глубокий и цепляющий разбор характера человека на русском языке "
-        "(обращайся к нему на «ты», используй его имя). Соедини воедино знак зодиака, арканы и числа — "
-        "не перечисляй цифры списком заново, они уже показаны выше.\n\n"
+        "Дай короткий, точный и цепляющий разбор характера на русском языке (обращайся на «ты» по имени). "
+        "Соедини знак зодиака, арканы и числа — не перечисляй их списком заново.\n\n"
         "Правила:\n"
-        "- Ровно 4–6 выразительных предложений: главный характер и сильная сторона, скрытая черта/слабость, "
-        "как человек ведёт себя с людьми и что даёт ему удачу в этом году.\n"
-        "- Атмосферно, с лёгкой мистикой, но без канцелярита и пустых клише.\n"
+        "- Ровно 3–4 коротких, ёмких предложения: главная черта, скрытая слабость, как ведёт себя с людьми и в чём удача этого года.\n"
+        "- Без приветствий («Привет!», «Наш утончённый...»), без воды и без клише «всё в твоих руках».\n"
         "- Без Markdown (никаких **, *, #, `).\n"
-        "- Без мрачных пророчеств, пугалок, медицинских или юридических советов."
+        "- Без пугалок, травли, медицинских или юридических советов."
     )
     text, saw_429 = await _generate_text(prompt, api_key, temperature=0.8)
     if text:
@@ -404,41 +402,56 @@ async def analyze_divination_profile(profile: DivinationProfile, api_key: str) -
     return f"{header}\n\n{fallback}"
 
 
+def _draw_spread(topic: str) -> tuple[list[tuple[str, int]], str, str]:
+    """Draws 3 distinct Major Arcana cards. Returns (cards, html_block, prompt_block)."""
+    labels_map = {
+        "compatibility": ("Притяжение", "Преграда", "Итог"),
+        "personality": ("Суть", "Тень", "Сила"),
+        "future": ("Сейчас", "Поворот", "Итог"),
+    }
+    labels = labels_map.get(topic, ("Сейчас", "Поворот", "Итог"))
+    nums = random.sample(range(1, 23), 3)
+    cards = list(zip(labels, nums))
+    html_lines = ["🃏 <b>Расклад (3 карты):</b>"]
+    ctx_lines = ["Расклад Таро (3 карты):"]
+    for label, num in cards:
+        roman, title, plus, shadow = MAJOR_ARCANA[num]
+        html_lines.append(f"• {label}: <b>{roman} — {title}</b>")
+        ctx_lines.append(f"- {label}: {roman} {title} (свет: {plus}; тень: {shadow})")
+    return cards, "\n".join(html_lines), "\n".join(ctx_lines)
+
+
 async def answer_divination_question(
     profile: DivinationProfile,
     question: str,
     api_key: str,
 ) -> str:
-    """Draws a random Major Arcana card and answers the user's question based on their profile."""
-    card_num = random.randint(1, 22)
-    roman, title, plus, shadow = MAJOR_ARCANA[card_num]
+    """Draws a 3-card Major Arcana spread and gives a direct, concise prediction."""
+    _, spread_html, spread_ctx = _draw_spread("future")
     today_str = datetime.now(timezone.utc).strftime("%d.%m.%Y")
     ctx = _profile_context_for_prompt(profile)
 
     prompt = (
-        f"Ты — опытный, атмосферный таролог и нумеролог. Сегодня: {today_str}.\n"
-        "Данные вопрошающего:\n"
-        f"{ctx}\n\n"
-        f"На вопрос выпала карта дня: {roman} — {title} (свет: {plus}; тень: {shadow}).\n"
-        f"Вопрос человека: {question.strip()}\n\n"
-        "Дай атмосферный, яркий и осмысленный ответ на этот вопрос на том же языке, на котором задан вопрос "
-        "(по умолчанию — на русском). Обращайся к человеку на «ты» по имени. Опирайся на выпавшую карту, "
-        "его арканы и персональный год.\n\n"
-        "Правила:\n"
-        "- Ровно 4–6 предложений: чёткий образный прогноз/ответ на вопрос + практичный совет, на что обратить внимание.\n"
-        "- В конце добавь короткую тёплую фразу в духе, что карты показывают направление, а выбор остаётся за тобой.\n"
-        "- Без Markdown (никаких **, *, #, `).\n"
-        "- Без пугающих предсказаний (смерть, болезни, катастрофы) и без опасных медицинских/финансовых советов."
+        f"Ты — таролог и нумеролог. Сегодня: {today_str}.\n"
+        f"Данные:\n{ctx}\n\n"
+        f"{spread_ctx}\n\n"
+        f"Вопрос: {question.strip()}\n\n"
+        "Сделай короткий, прямой и уверенный расклад на языке вопроса (по умолчанию русский). "
+        "Опирайся на 3 выпавшие карты, знак зодиака, арканы и числа.\n\n"
+        "Формат (СТРОГО коротко, без Markdown — никаких **, *, #, `):\n"
+        "1. Три короткие строки по картам (по 1 короткому предложению, без воды).\n"
+        "2. Пустая строка и строка «Итог: ...» — прямой, конкретный ответ/вердикт на вопрос (1–2 предложения).\n\n"
+        "Запрещено:\n"
+        "- Приветствия («Привет!», «Дорогая группа!»), пафосные заходы («Звёзды шепчут...»).\n"
+        "- Отмазки вроде «всё в твоих руках», «карты лишь показывают направление», «решаешь ты сам» — гадай прямо!\n"
+        "- Пугающие предсказания (смерть, болезни, катастрофы) и медицинские/финансовые советы."
     )
 
-    header = (
-        f"🔮 <b>Ответ для {html.escape(profile.name)}</b>\n"
-        f"🃏 <b>Выпавшая карта:</b> {roman} — {title} ({card_num})"
-    )
-    text, saw_429 = await _generate_text(prompt, api_key, temperature=0.85)
+    header = f"🔮 <b>Расклад для {html.escape(profile.name)}</b>\n\n{spread_html}"
+    text, saw_429 = await _generate_text(prompt, api_key, temperature=0.8)
     if text:
-        if len(text) > 1600:
-            text = text[:1597] + "..."
+        if len(text) > 1200:
+            text = text[:1197] + "..."
         return f"{header}\n\n{html.escape(text)}"
 
     if saw_429:
@@ -642,56 +655,55 @@ async def oracle_step(
             people,
         )
 
-    # Ready to answer: calculate exact Python astrology/numerology/tarot
+    # Ready to answer: calculate exact Python astrology/numerology/tarot + 3-card spread
     html_header, math_ctx = _build_people_math_blocks(people)
-    card_num = random.randint(1, 22)
-    roman, title, plus, shadow = MAJOR_ARCANA[card_num]
+    _, spread_html, spread_ctx = _draw_spread(topic)
 
-    topic_hint = {
-        "future": "Дай чёткий, яркий и конкретный по настроению прогноз на будущее/завтра + 1 практичный совет.",
-        "personality": "Дай живой, точный разбор характера (сильная сторона, скрытая черта/слабость, как видится другим в группе и что приносит удачу).",
-        "compatibility": "Разбери совместимость пары ярко и интересно для всей группы: что их тянет друг к другу, где могут искрить/спорить, общий вердикт (можно в % или ярким образом) и совет.",
-    }.get(topic, "Дай яркий, осмысленный и точный ответ на вопрос + 1 совет.")
+    verdict_hint = {
+        "future": "В «Итог:» дай прямой, конкретный прогноз — что именно произойдёт (выйдет / не выйдет, удача / задержка).",
+        "personality": "В «Итог:» дай чёткий вердикт, что это за человек в двух словах, без лести.",
+        "compatibility": "В «Итог:» дай прямой вердикт: будут вместе или нет, плюс примерный % совместимости.",
+    }.get(topic, "В «Итог:» дай прямой, конкретный вердикт/ответ на вопрос (1–2 предложения).")
 
-    math_section = f"ТОЧНЫЕ РАСЧЁТЫ (используй их, НЕ пересчитывай):\n{math_ctx}\n\n" if math_ctx else ""
+    math_section = f"ТОЧНЫЕ РАСЧЁТЫ (используй их, НЕ пересчитывай и НЕ выводи списком заново):\n{math_ctx}\n\n" if math_ctx else ""
 
     final_prompt = (
-        f"Ты — харизматичный таролог, астролог и нумеролог в дружеской Telegram-группе. Сегодня: {today_str}.\n"
+        f"Ты — таролог, астролог и нумеролог. Сегодня: {today_str}.\n"
         f"Исходный вопрос: {original_question}\n"
         f"{author_note}\n"
-        f"Уточнения из чата:\n{hist_text}\n\n"
+        f"Уточнения:\n{hist_text}\n\n"
         f"{math_section}"
-        f"Выпавшая карта Таро: {roman} — {title} (свет: {plus}; тень: {shadow}).\n\n"
-        f"{topic_hint}\n"
-        "Отвечай так, чтобы было интересно читать всей группе (обращайся живо, по именам, с лёгкой мистикой и иронией, "
-        "но без злых оскорблений). Язык — как в вопросе (по умолчанию русский).\n\n"
-        "Правила:\n"
-        "- Ровно 5–7 выразительных предложений, без воды и без повторного списка цифр (расчёт уже показан выше).\n"
-        "- Без Markdown (никаких **, *, #, `).\n"
-        "- Без пугающих предсказаний (смерть, болезни, катастрофы), без травли и без опасных медицинских/финансовых советов.\n"
-        "- В конце короткая лёгкая строчка в духе: карты показывают направление, а решают сами люди."
+        f"{spread_ctx}\n\n"
+        "Сделай КОРОТКИЙ, живой и прямой расклад на языке вопроса (по умолчанию русский). "
+        "Опирайся на 3 карты, знаки, числа и арканы.\n\n"
+        "Формат (СТРОГО коротко, всего до 60–80 слов, без Markdown — никаких **, *, #, `):\n"
+        "- По одной короткой строке (1 сжатое предложение) на каждую из 3 карт, привязывая к вопросу.\n"
+        f"- Пустая строка и «Итог: ...» (1–2 предложения). {verdict_hint}\n\n"
+        "Запрещено:\n"
+        "- Приветствия («Привет, дорогая группа!», «Наш утончённый...»), пафос («Звёзды шепчут...», «энергетика года выводит на уровень...»).\n"
+        "- Отмазки вроде «всё в твоих руках», «карты показывают направление, а решают люди», «главное верить в себя» — гадай уверенно и по делу!\n"
+        "- Пугающие предсказания (смерть, болезни, катастрофы), травля, опасные медицинские/финансовые советы."
     )
 
-    answer_text, saw_429_final = await _generate_text(final_prompt, api_key, temperature=0.85)
+    answer_text, saw_429_final = await _generate_text(final_prompt, api_key, temperature=0.8)
     if not answer_text:
         if saw_429_final:
             return "error", "⏳ <b>Превышен лимит запросов к нейросети.</b>\nПопробуйте через минуту.", people
         return "error", "🔮 Не удалось сложить расклад сейчас — попробуй ещё раз.", people
 
-    if len(answer_text) > 1800:
-        answer_text = answer_text[:1797] + "..."
+    if len(answer_text) > 1200:
+        answer_text = answer_text[:1197] + "..."
 
     title_map = {
-        "future": "🔮 <b>Предсказание</b>",
-        "personality": "🔮 <b>Разбор человека</b>",
-        "compatibility": "🔮 <b>Разбор совместимости</b>",
+        "future": "🔮 <b>Расклад на будущее</b>",
+        "personality": "🔮 <b>Расклад на человека</b>",
+        "compatibility": "🔮 <b>Расклад на совместимость</b>",
     }
-    top = title_map.get(topic, "🔮 <b>Ответ карт</b>")
-    card_line = f"🃏 <b>Выпавшая карта:</b> {roman} — {title} ({card_num})"
+    top = title_map.get(topic, "🔮 <b>Расклад Таро</b>")
     if html_header:
-        full_msg = f"{top}\n\n{html_header}\n{card_line}\n\n✨ {html.escape(answer_text)}"
+        full_msg = f"{top}\n\n{html_header}\n\n{spread_html}\n\n{html.escape(answer_text)}"
     else:
-        full_msg = f"{top}\n{card_line}\n\n✨ {html.escape(answer_text)}"
+        full_msg = f"{top}\n\n{spread_html}\n\n{html.escape(answer_text)}"
 
     return "answer", full_msg, people
 
