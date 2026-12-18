@@ -51,6 +51,7 @@ from divination import (
     answer_divination_question,
     calculate_profile,
     create_form_token,
+    oracle_step,
     parse_birth_date,
     parse_name_and_date,
     verify_form_token,
@@ -73,6 +74,12 @@ DIVINATION_TTL_SECONDS = 20 * 60  # 20 minutes
 # Runtime config populated in run() for building form URLs & signing tokens
 _RUNTIME_WEBHOOK_BASE = ""
 _RUNTIME_SECRET = ""
+
+# Active interactive multi-turn oracle sessions: (chat_id, prompt_msg_id) -> session dict
+# Shared per chat so anyone replying to the bot's clarifying question can answer in a group.
+_ORACLE_SESSIONS: dict[tuple[int, int], dict] = {}
+_ORACLE_LATEST_PRIVATE: dict[int, int] = {}
+ORACLE_MAX_TURNS = 3
 
 
 class DivinationStates(StatesGroup):
@@ -99,10 +106,23 @@ JOKE_TRIGGER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Matches divination trigger like "гадание", "погадай!", "таро?", "аркан"
+# Matches standalone form-divination trigger like "гадание", "погадай!", "таро?", "аркан"
 DIVINATION_TRIGGER_RE = re.compile(
     r"^\s*(?:гадани[ея]|погадай|погадать|гадать|таро|аркан|нумерология)\s*[?!.,…]*\s*$",
     re.IGNORECASE,
+)
+
+# Matches oracle-only words (on reply or with inline question)
+ORACLE_REPLY_RE = re.compile(
+    r"^\s*(?:нагадай|нагадать|погадай|погадать|гадани[ея]|гадать|предскажи|предсказание|"
+    r"таро|совместимость|посмотри\s+по\s+(?:картам|зв[её]здам))\s*[?!.,…]*\s*$",
+    re.IGNORECASE,
+)
+
+ORACLE_PREFIX_RE = re.compile(
+    r"^\s*(?:нагадай|нагадать|погадай|погадать|предскажи|совместимость|"
+    r"посмотри\s+по\s+(?:картам|зв[её]здам))(?:\s*[,:\-–—]?\s+|\s+)(.+)$",
+    re.IGNORECASE | re.DOTALL,
 )
 
 router = Router()
@@ -132,6 +152,39 @@ def is_divination_trigger(text: str, bot_username: str | None) -> bool:
         return False
     cleaned = _strip_mention(raw, bot_username)
     return bool(DIVINATION_TRIGGER_RE.match(cleaned))
+
+
+def parse_oracle_trigger(text: str, bot_username: str | None, has_reply: bool) -> tuple[str, str]:
+    """
+    Returns (mode, inline_question):
+      - ("oracle", inline_question): run interactive AI oracle (if inline_question is empty, use replied text)
+      - ("form", ""): open standalone Name + Birth Date divination card
+      - ("oracle_hint", ""): standalone 'нагадай' / 'совместимость' without reply or text
+      - ("none", ""): not a divination/oracle message
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return "none", ""
+    cleaned = _strip_mention(raw, bot_username)
+    if not cleaned:
+        return "none", ""
+
+    if has_reply and ORACLE_REPLY_RE.match(cleaned):
+        return "oracle", ""
+
+    m = ORACLE_PREFIX_RE.match(cleaned)
+    if m:
+        rest = m.group(1).strip()
+        if len(rest) >= 3:
+            return "oracle", rest
+
+    if DIVINATION_TRIGGER_RE.match(cleaned):
+        return "form", ""
+
+    if ORACLE_REPLY_RE.match(cleaned):
+        return "oracle_hint", ""
+
+    return "none", ""
 
 
 def extract_claim(
@@ -329,7 +382,8 @@ async def cmd_start(message: Message) -> None:
         "2. Ответь на сообщение или скриншот фразой <b>«это правда?»</b> — проверю факт.\n"
         "3. Или напиши прямо: <i>«Это правда, что …?»</i> / <code>/check</code>.\n"
         "4. Ответь на сообщение словом <b>«шутка»</b> (или <code>/joke</code>) — выдам короткую шутку.\n"
-        "5. Напиши <b>«гадание»</b> (или <code>/gadanie</code>) — разбор знака зодиака, нумерологии, арканов Таро и ответ на твой вопрос.",
+        "5. Ответь на любой вопрос словом <b>«нагадай»</b> (или напиши <i>«нагадай, что будет завтра?»</i> / <i>«совместимость ...»</i>) — сам уточню нужные данные (имя, дату рождения) и отвечу при всех в группе.\n"
+        "6. Напиши просто <b>«гадание»</b> (или <code>/gadanie</code>) — открою анкету для разбора карты судьбы и арканов.",
     )
 
 
@@ -340,11 +394,20 @@ async def cmd_help(message: Message) -> None:
 
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    cancelled = False
     cur = await state.get_state()
-    if cur is None:
-        return
-    await state.set_state(None)
-    await _safe_reply(message, "❌ Гадание отменено.")
+    if cur is not None:
+        await state.set_state(None)
+        cancelled = True
+    replied = message.reply_to_message
+    if replied and _ORACLE_SESSIONS.pop((message.chat.id, replied.message_id), None) is not None:
+        cancelled = True
+    if message.chat.type == ChatType.PRIVATE:
+        prev_id = _ORACLE_LATEST_PRIVATE.pop(message.chat.id, None)
+        if prev_id is not None and _ORACLE_SESSIONS.pop((message.chat.id, prev_id), None) is not None:
+            cancelled = True
+    if cancelled:
+        await _safe_reply(message, "❌ Гадание отменено.")
 
 
 async def _start_divination(message: Message, state: FSMContext) -> None:
@@ -506,8 +569,160 @@ async def cb_div_again(query: CallbackQuery, state: FSMContext, bot: Bot) -> Non
     await state.update_data(question_prompt_id=q_msg.message_id, started_at=time.time())
 
 
-@router.message(Command("gadanie", "taro", "fortune"))
-async def cmd_gadanie(message: Message, state: FSMContext) -> None:
+def _cleanup_oracle_sessions() -> None:
+    now = time.time()
+    expired = [
+        key for key, sess in _ORACLE_SESSIONS.items()
+        if (now - float(sess.get("updated_at", 0))) > DIVINATION_TTL_SECONDS
+    ]
+    for key in expired:
+        _ORACLE_SESSIONS.pop(key, None)
+
+
+async def _run_oracle_turn(
+    bot: Bot,
+    session: dict,
+    reply_target: Message,
+) -> None:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        await _safe_reply(reply_target, "⚠️ Не задан <code>GEMINI_API_KEY</code> в настройках бота.")
+        return
+
+    with suppress(Exception):
+        await bot.send_chat_action(chat_id=session["chat_id"], action=ChatAction.TYPING)
+
+    status, html_msg, people = await oracle_step(
+        original_question=session["original_question"],
+        subject_author=session.get("subject_author"),
+        dialog_history=session["history"],
+        turn=session["turn"],
+        max_turns=session["max_turns"],
+        api_key=api_key,
+        existing_people=session.get("people"),
+    )
+    session["people"] = people
+    session["updated_at"] = time.time()
+
+    if status == "ask":
+        session["history"].append(("Оракул", re.sub(r"<[^>]+>", "", html_msg).split("\n")[0].strip()))
+        # If someone else triggered "нагадай" on User A's question, mention User A for ForceReply
+        subject_uid = session.get("subject_user_id")
+        subject_name = session.get("subject_author")
+        if (
+            subject_uid
+            and subject_name
+            and reply_target.from_user
+            and reply_target.from_user.id != subject_uid
+            and session["turn"] == 0
+        ):
+            mention = f'<a href="tg://user?id={subject_uid}">{html.escape(subject_name)}</a>'
+            html_msg = f"{mention}, {html_msg}"
+
+        try:
+            sent = await reply_target.reply(
+                html_msg,
+                reply_markup=ForceReply(selective=True, input_field_placeholder="Ответь на вопрос..."),
+                disable_web_page_preview=True,
+            )
+        except TelegramAPIError as exc:
+            logger.error("Failed to send oracle question in chat %s: %s", session["chat_id"], exc)
+            return
+
+        _ORACLE_SESSIONS[(session["chat_id"], sent.message_id)] = session
+        if reply_target.chat.type == ChatType.PRIVATE:
+            _ORACLE_LATEST_PRIVATE[session["chat_id"]] = sent.message_id
+        return
+
+    # Final answer or error
+    await _safe_reply(reply_target, html_msg)
+
+
+async def _start_oracle(message: Message, bot: Bot, inline_question: str) -> None:
+    _cleanup_oracle_sessions()
+    replied = _get_real_reply(message)
+    question = inline_question.strip()
+    subject_author: str | None = None
+    subject_user_id: int | None = None
+
+    if not question and replied:
+        question = (replied.text or replied.caption or "").strip()
+        subject_author = _get_author_name(replied)
+        if replied.from_user and not replied.from_user.is_bot:
+            subject_user_id = replied.from_user.id
+    elif question:
+        subject_author = _get_author_name(message)
+        if message.from_user and not message.from_user.is_bot:
+            subject_user_id = message.from_user.id
+
+    if not question:
+        await _safe_reply(
+            message,
+            "Ответь словом <b>«нагадай»</b> на сообщение с вопросом — "
+            "или напиши сразу, например: <i>«нагадай, что меня ждёт завтра?»</i>",
+        )
+        return
+
+    thread_id = message.message_thread_id if getattr(message, "is_topic_message", False) else None
+    session = {
+        "chat_id": message.chat.id,
+        "thread_id": thread_id,
+        "original_question": question,
+        "subject_author": subject_author,
+        "subject_user_id": subject_user_id,
+        "history": [],
+        "people": [],
+        "turn": 0,
+        "max_turns": ORACLE_MAX_TURNS,
+        "updated_at": time.time(),
+    }
+    logger.info("Trigger=oracle_start chat=%s (%s)", message.chat.id, message.chat.type)
+    await _run_oracle_turn(bot, session, message)
+
+
+async def _try_handle_oracle_reply(message: Message, bot: Bot, text: str) -> bool:
+    _cleanup_oracle_sessions()
+    chat_id = message.chat.id
+    is_private = message.chat.type == ChatType.PRIVATE
+    replied = message.reply_to_message
+    key: tuple[int, int] | None = None
+
+    if replied and (chat_id, replied.message_id) in _ORACLE_SESSIONS:
+        key = (chat_id, replied.message_id)
+    elif is_private and chat_id in _ORACLE_LATEST_PRIVATE:
+        cand = (chat_id, _ORACLE_LATEST_PRIVATE[chat_id])
+        if cand in _ORACLE_SESSIONS:
+            key = cand
+
+    if key is None:
+        return False
+
+    session = _ORACLE_SESSIONS.pop(key, None)
+    if is_private:
+        _ORACLE_LATEST_PRIVATE.pop(chat_id, None)
+    if not session:
+        return False
+
+    if text.strip().lower() in ("отмена", "отменить", "стоп", "cancel"):
+        await _safe_reply(message, "❌ Гадание отменено.")
+        return True
+
+    speaker = _get_author_name(message) or "Участник"
+    session["history"].append((speaker, text.strip()))
+    session["turn"] += 1
+    logger.info("Trigger=oracle_reply chat=%s turn=%s", chat_id, session["turn"])
+    await _run_oracle_turn(bot, session, message)
+    return True
+
+
+@router.message(Command("gadanie", "nagaday", "taro", "fortune"))
+async def cmd_gadanie(message: Message, bot: Bot, state: FSMContext) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    inline = parts[1].strip() if len(parts) > 1 else ""
+    has_reply = bool(_get_real_reply(message))
+    if inline or has_reply:
+        await _start_oracle(message, bot, inline)
+        return
     logger.info("Trigger=gadanie_cmd chat=%s (%s)", message.chat.id, message.chat.type)
     await _start_divination(message, state)
 
@@ -685,17 +900,37 @@ async def on_message(message: Message, bot: Bot, state: FSMContext) -> None:
         return
 
     me = await bot.me()
+    is_private = message.chat.type == ChatType.PRIVATE
+    has_reply = bool(_get_real_reply(message))
 
-    if is_divination_trigger(text, me.username):
+    # 1. New oracle / divination trigger (checked first so users can start fresh anytime)
+    div_mode, div_inline = parse_oracle_trigger(text, me.username, has_reply=has_reply)
+    if div_mode == "oracle":
+        if is_private:
+            _ORACLE_LATEST_PRIVATE.pop(message.chat.id, None)
+        await _start_oracle(message, bot, div_inline)
+        return
+    if div_mode == "form":
+        if is_private:
+            _ORACLE_LATEST_PRIVATE.pop(message.chat.id, None)
         logger.info("Trigger=gadanie chat=%s (%s)", message.chat.id, message.chat.type)
         await _start_divination(message, state)
         return
-
-    if await _try_handle_divination_state(message, bot, state, text, me.username):
+    if div_mode == "oracle_hint":
+        await _safe_reply(
+            message,
+            "Ответь словом <b>«нагадай»</b> на сообщение с вопросом — "
+            "или напиши сразу, например: <i>«нагадай, что меня ждёт завтра?»</i>",
+        )
         return
 
-    is_private = message.chat.type == ChatType.PRIVATE
-    has_reply = bool(_get_real_reply(message))
+    # 2. Reply to an active interactive oracle clarifying question (any user in the group can reply)
+    if await _try_handle_oracle_reply(message, bot, text):
+        return
+
+    # 3. Active per-user form divination state
+    if await _try_handle_divination_state(message, bot, state, text, me.username):
+        return
 
     joke_hit, mentioned = is_joke_trigger(text, me.username)
     if joke_hit and (has_reply or mentioned or is_private or bool(message.photo)):

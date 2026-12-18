@@ -446,6 +446,256 @@ async def answer_divination_question(
     return f"{header}\n\nНейросеть временно не ответила — попробуй отправить вопрос ещё раз."
 
 
+# ---- Interactive multi-turn AI Oracle (for group & private Q&A) ----
+
+async def _generate_json(
+    prompt: str,
+    api_key: str,
+    temperature: float = 0.3,
+    models: Iterable[str] | None = None,
+) -> tuple[dict | None, bool]:
+    parts = [{"text": prompt}]
+    model_list = list(models) if models is not None else get_models()
+    saw_rate_limit = False
+
+    async with aiohttp.ClientSession() as session:
+        for model in model_list:
+            text, status, err = await _call_gemini(
+                session,
+                api_key,
+                model,
+                parts,
+                use_search=False,
+                temperature=temperature,
+                max_output_tokens=450,
+                response_mime_type="application/json",
+            )
+            if text:
+                cleaned = text.strip()
+                cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+                cleaned = re.sub(r"\s*```$", "", cleaned)
+                try:
+                    parsed = json.loads(cleaned)
+                    if isinstance(parsed, dict):
+                        logger.info("Oracle JSON generated with %s", model)
+                        return parsed, False
+                except json.JSONDecodeError as exc:
+                    logger.warning("Oracle JSON decode failed on %s: %s", model, exc)
+                    continue
+            else:
+                logger.warning("Gemini oracle JSON %s failed [%s]: %s", model, status, err)
+                if status == 429:
+                    saw_rate_limit = True
+                if status == 401 or status is None:
+                    break
+    return None, saw_rate_limit
+
+
+def _build_people_math_blocks(
+    raw_people: list[dict],
+) -> tuple[str, str]:
+    """
+    Takes extracted people dicts from Gemini:
+      [{"name": "...", "birth_date": "DD.MM.YYYY" | null, "birth_year": int | null, "zodiac": str | null}]
+    Returns (html_header_block, plain_prompt_context_block).
+    """
+    profiles: list[DivinationProfile] = []
+    html_lines: list[str] = []
+    ctx_lines: list[str] = []
+    today = datetime.now(timezone.utc).date()
+
+    for item in raw_people[:4]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()[:60]
+        raw_bdate = str(item.get("birth_date") or "").strip()
+        bdate = parse_birth_date(raw_bdate) if raw_bdate else None
+
+        if bdate:
+            prof = calculate_profile(name or "Участник", bdate, today=today)
+            profiles.append(prof)
+            html_lines.append(
+                f"{prof.zodiac_emoji} <b>{html.escape(prof.name)}</b> ({bdate.strftime('%d.%m.%Y')}): "
+                f"{prof.zodiac_name} ({prof.zodiac_element}), {prof.chinese_emoji} {prof.chinese_animal}, "
+                f"ЧЖП <b>{prof.life_path}</b>, арканы: <b>{MAJOR_ARCANA[prof.arcana_personality][0]} "
+                f"{MAJOR_ARCANA[prof.arcana_personality][1]}</b> / "
+                f"<b>{MAJOR_ARCANA[prof.arcana_destiny][0]} {MAJOR_ARCANA[prof.arcana_destiny][1]}</b>"
+            )
+            ctx_lines.append(_profile_context_for_prompt(prof))
+        elif name:
+            extras_html: list[str] = []
+            extras_ctx: list[str] = []
+            raw_year = item.get("birth_year")
+            try:
+                yr = int(raw_year) if raw_year is not None else None
+            except (TypeError, ValueError):
+                yr = None
+            if yr and 1900 <= yr <= today.year:
+                ce, ca, cel = get_chinese_sign(yr)
+                extras_html.append(f"{yr} г., {ce} {ca} ({cel})")
+                extras_ctx.append(f"год рождения {yr} ({ca}, стихия {cel})")
+            zod = str(item.get("zodiac") or "").strip()
+            if zod:
+                extras_html.append(html.escape(zod))
+                extras_ctx.append(f"знак зодиака {zod}")
+            if extras_html:
+                html_lines.append(f"• <b>{html.escape(name)}</b>: {', '.join(extras_html)}")
+                ctx_lines.append(f"Имя: {name}; {', '.join(extras_ctx)}.")
+
+    # Pair compatibility math when exactly 2 full profiles exist
+    if len(profiles) == 2:
+        p1, p2 = profiles
+        pair_num = reduce_numerology(p1.life_path + p2.life_path, masters=(11, 22))
+        pair_arc = reduce_arcana(p1.arcana_destiny + p2.arcana_destiny)
+        pr_rom, pr_title, pr_plus, pr_shadow = MAJOR_ARCANA[pair_arc]
+        same_or_pair = (
+            f"стихия {p1.zodiac_element}"
+            if p1.zodiac_element == p2.zodiac_element
+            else f"{p1.zodiac_element} + {p2.zodiac_element}"
+        )
+        html_lines.append(
+            f"💞 <b>Совместимость пары:</b> {same_or_pair}, число союза <b>{pair_num}</b>, "
+            f"аркан пары: <b>{pr_rom} — {pr_title} ({pair_arc})</b>"
+        )
+        ctx_lines.append(
+            f"СОВМЕСТИМОСТЬ ПАРЫ ({p1.name} и {p2.name}): стихии {same_or_pair}; "
+            f"число союза {pair_num} ({NUMEROLOGY_MEANINGS.get(pair_num, '')}); "
+            f"аркан пары {pr_rom} {pr_title} (свет: {pr_plus}; тень: {pr_shadow})."
+        )
+
+    return "\n".join(html_lines), "\n\n".join(ctx_lines)
+
+
+def _format_dialog_history(history: list[tuple[str, str]]) -> str:
+    if not history:
+        return "(пока нет дополнительных ответов)"
+    return "\n".join(f"- {speaker}: {msg}" for speaker, msg in history)
+
+
+async def oracle_step(
+    original_question: str,
+    subject_author: str | None,
+    dialog_history: list[tuple[str, str]],
+    turn: int,
+    max_turns: int,
+    api_key: str,
+    existing_people: list[dict] | None = None,
+) -> tuple[str, str, list[dict]]:
+    """
+    Runs one step of the interactive AI oracle.
+    Returns (status, html_message, people_list):
+      - status == "ask": send html_message and wait for reply
+      - status == "answer": send final html_message and close session
+      - status == "error": send error html_message and keep or close session
+    """
+    today_str = datetime.now(timezone.utc).strftime("%d.%m.%Y")
+    author_note = f"Автор исходного сообщения: {subject_author}." if subject_author else ""
+    hist_text = _format_dialog_history(dialog_history)
+    known_json = json.dumps(existing_people or [], ensure_ascii=False)
+    must_answer = turn >= max_turns
+
+    decide_prompt = (
+        f"Ты — умный, харизматичный таролог/нумеролог/астролог в Telegram-группе. Сегодня: {today_str}.\n"
+        f"Исходный вопрос: {original_question}\n"
+        f"{author_note}\n"
+        f"Уже известные данные о людях: {known_json}\n"
+        f"Ход диалога (шаг {turn} из {max_turns}):\n{hist_text}\n\n"
+        "Твоя задача: решить, достаточно ли данных для яркого и точного гадания/разбора, или нужно уточнить.\n"
+        "Какие данные обычно нужны:\n"
+        "- Вопрос про будущее/завтра/событие («что будет завтра?»): имя и дата рождения человека (если не хочет давать дату — хватит хотя бы года/знака или коротко, что за планы/сфера волнует).\n"
+        "- Вопрос про характер («что за я человек?»): имя, дата рождения (можно также спросить 1 короткий уточняющий вопрос, если даты нет).\n"
+        "- Вопрос про совместимость («этот и этот будут вместе?»): кто именно (имена ОБОИХ людей) и их даты рождения (или хотя бы год/знак), а также кто они сейчас (друзья, пара, симпатия — если не понятно).\n\n"
+        "Правила:\n"
+        "- Если ключевых данных (имени или даты рождения нужного человека / обоих людей) ещё НЕТ и человек не сказал «не знаю/не скажу», верни action=\"ask\".\n"
+        "- Задавай за раз 1 короткий, дружелюбный и живой вопрос (можно попросить сразу имя и дату рождения одним сообщением), без воды и без Markdown.\n"
+        "- Если данных достаточно ИЛИ человек уже сказал, что не знает дату/год, верни action=\"answer\".\n"
+        f"{'- ОБЯЗАТЕЛЬНО верни action=\"answer\", потому что лимит уточняющих вопросов исчерпан!' if must_answer else ''}\n"
+        "- В поле people собери ВСЕХ упомянутых людей с уже известными данными (сохраняй и дополняй ранее известные). "
+        "Дату приводи к формату DD.MM.YYYY, если указана полная дата; иначе null.\n\n"
+        "Верни СТРОГО JSON-объект такого вида:\n"
+        '{\n'
+        '  "action": "ask" или "answer",\n'
+        '  "topic": "future" | "personality" | "compatibility" | "general",\n'
+        '  "question_to_user": "короткий вопрос для чата (если action=ask, иначе пустая строка)",\n'
+        '  "people": [{"name": "Имя", "birth_date": "DD.MM.YYYY или null", "birth_year": 2003 или null, "zodiac": "знак или null"}]\n'
+        '}'
+    )
+
+    decision, saw_429 = await _generate_json(decide_prompt, api_key, temperature=0.25)
+    if decision is None:
+        if saw_429:
+            return "error", "⏳ <b>Превышен лимит запросов к нейросети.</b>\nПопробуйте через минуту.", existing_people or []
+        return "error", "🔮 Нейросеть временно не ответила. Попробуй ещё раз.", existing_people or []
+
+    people = decision.get("people")
+    if not isinstance(people, list):
+        people = existing_people or []
+
+    action = str(decision.get("action", "answer")).strip().lower()
+    topic = str(decision.get("topic", "general")).strip().lower()
+    q_to_user = str(decision.get("question_to_user", "")).strip()
+
+    if action == "ask" and not must_answer and q_to_user:
+        return (
+            "ask",
+            f"🔮 {html.escape(q_to_user)}\n<i>(Ответь reply на это сообщение • /cancel — отмена)</i>",
+            people,
+        )
+
+    # Ready to answer: calculate exact Python astrology/numerology/tarot
+    html_header, math_ctx = _build_people_math_blocks(people)
+    card_num = random.randint(1, 22)
+    roman, title, plus, shadow = MAJOR_ARCANA[card_num]
+
+    topic_hint = {
+        "future": "Дай чёткий, яркий и конкретный по настроению прогноз на будущее/завтра + 1 практичный совет.",
+        "personality": "Дай живой, точный разбор характера (сильная сторона, скрытая черта/слабость, как видится другим в группе и что приносит удачу).",
+        "compatibility": "Разбери совместимость пары ярко и интересно для всей группы: что их тянет друг к другу, где могут искрить/спорить, общий вердикт (можно в % или ярким образом) и совет.",
+    }.get(topic, "Дай яркий, осмысленный и точный ответ на вопрос + 1 совет.")
+
+    math_section = f"ТОЧНЫЕ РАСЧЁТЫ (используй их, НЕ пересчитывай):\n{math_ctx}\n\n" if math_ctx else ""
+
+    final_prompt = (
+        f"Ты — харизматичный таролог, астролог и нумеролог в дружеской Telegram-группе. Сегодня: {today_str}.\n"
+        f"Исходный вопрос: {original_question}\n"
+        f"{author_note}\n"
+        f"Уточнения из чата:\n{hist_text}\n\n"
+        f"{math_section}"
+        f"Выпавшая карта Таро: {roman} — {title} (свет: {plus}; тень: {shadow}).\n\n"
+        f"{topic_hint}\n"
+        "Отвечай так, чтобы было интересно читать всей группе (обращайся живо, по именам, с лёгкой мистикой и иронией, "
+        "но без злых оскорблений). Язык — как в вопросе (по умолчанию русский).\n\n"
+        "Правила:\n"
+        "- Ровно 5–7 выразительных предложений, без воды и без повторного списка цифр (расчёт уже показан выше).\n"
+        "- Без Markdown (никаких **, *, #, `).\n"
+        "- Без пугающих предсказаний (смерть, болезни, катастрофы), без травли и без опасных медицинских/финансовых советов.\n"
+        "- В конце короткая лёгкая строчка в духе: карты показывают направление, а решают сами люди."
+    )
+
+    answer_text, saw_429_final = await _generate_text(final_prompt, api_key, temperature=0.85)
+    if not answer_text:
+        if saw_429_final:
+            return "error", "⏳ <b>Превышен лимит запросов к нейросети.</b>\nПопробуйте через минуту.", people
+        return "error", "🔮 Не удалось сложить расклад сейчас — попробуй ещё раз.", people
+
+    if len(answer_text) > 1800:
+        answer_text = answer_text[:1797] + "..."
+
+    title_map = {
+        "future": "🔮 <b>Предсказание</b>",
+        "personality": "🔮 <b>Разбор человека</b>",
+        "compatibility": "🔮 <b>Разбор совместимости</b>",
+    }
+    top = title_map.get(topic, "🔮 <b>Ответ карт</b>")
+    card_line = f"🃏 <b>Выпавшая карта:</b> {roman} — {title} ({card_num})"
+    if html_header:
+        full_msg = f"{top}\n\n{html_header}\n{card_line}\n\n✨ {html.escape(answer_text)}"
+    else:
+        full_msg = f"{top}\n{card_line}\n\n✨ {html.escape(answer_text)}"
+
+    return "answer", full_msg, people
+
+
 # ---- Signed tokens for the web form ----
 
 def create_form_token(

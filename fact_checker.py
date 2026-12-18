@@ -126,18 +126,22 @@ async def _call_gemini(
     use_search: bool,
     temperature: float = 0.2,
     max_output_tokens: int = 350,
+    response_mime_type: str | None = None,
 ) -> tuple[str | None, int | None, str]:
     url = f"{GEMINI_BASE_URL}/{model}:generateContent"
     headers = {
         "Content-Type": "application/json",
         "x-goog-api-key": api_key,
     }
+    gen_config: dict = {
+        "temperature": temperature,
+        "maxOutputTokens": max_output_tokens,
+    }
+    if response_mime_type:
+        gen_config["responseMimeType"] = response_mime_type
     payload: dict = {
         "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {
-            "temperature": temperature,
-            "maxOutputTokens": max_output_tokens,
-        },
+        "generationConfig": gen_config,
     }
     if use_search:
         payload["tools"] = [{"google_search": {}}]
