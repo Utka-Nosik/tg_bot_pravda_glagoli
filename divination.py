@@ -414,7 +414,6 @@ def _draw_spread(topic: str) -> tuple[list[tuple[str, int]], str, str]:
     """Draws 3 distinct Major Arcana cards. Returns (cards, html_block, prompt_block)."""
     labels_map = {
         "compatibility": ("Притяжение", "Преграда", "Итог"),
-        "personality": ("Суть", "Тень", "Сила"),
         "future": ("Сейчас", "Поворот", "Итог"),
     }
     labels = labels_map.get(topic, ("Сейчас", "Поворот", "Итог"))
@@ -792,6 +791,54 @@ async def oracle_step(
             people,
         )
 
+    # Personality reading: use ONLY exact zodiac, numerology, and birth Arcana (no random 3-card spread)
+    if topic == "personality":
+        today_date = datetime.now(timezone.utc).date()
+        full_profiles: list[DivinationProfile] = []
+        for item in people[:4]:
+            if not isinstance(item, dict):
+                continue
+            raw_bdate = str(item.get("birth_date") or "").strip()
+            bdate = parse_birth_date(raw_bdate) if raw_bdate else None
+            if bdate:
+                nm = str(item.get("name") or "").strip()[:60] or subject_author or "Участник"
+                full_profiles.append(calculate_profile(nm, bdate, today=today_date))
+
+        if len(full_profiles) == 1:
+            prof = full_profiles[0]
+            header_block = format_profile_header(prof).replace("🔮 <b>Карта судьбы:", "🕯 <b>Характеристика:", 1)
+            math_ctx = _profile_context_for_prompt(prof)
+        else:
+            html_header, math_ctx, _, _ = _build_people_math_blocks(people, outcome_card=None, is_compatibility=False)
+            header_block = f"🕯 <b>Характеристика</b>\n\n{html_header}" if html_header else "🕯 <b>Характеристика</b>"
+
+        math_section = f"ТОЧНЫЕ РАСЧЁТЫ (используй их, НЕ пересчитывай и НЕ путай ЧЖП с номером Аркана судьбы):\n{math_ctx}\n\n" if math_ctx else ""
+        pers_prompt = (
+            f"{WITCH_PERSONA}\n"
+            f"Исходный вопрос: {original_question}\n"
+            f"{author_note}\n"
+            f"Уточнения:\n{hist_text}\n\n"
+            f"{math_section}"
+            "Дай КОРОТКУЮ, холодную и точную характеристику человека на языке вопроса (по умолчанию русский), "
+            "опираясь ТОЛЬКО на его знак зодиака, восточный год, числа нумерологии и его личные арканы рождения. "
+            "НЕ выдумывай и НЕ тяни случайные карты Таро.\n\n"
+            "Формат (СТРОГО коротко, всего до 60–80 слов, без Markdown — никаких **, *, #, `):\n"
+            "- 3–4 сжатых предложения: главный характер и сильная сторона, скрытая слабость/тень, как ведёт себя с людьми.\n"
+            "- Пустая строка и «Итог: ...» (1–2 предложения) — чёткий вердикт без лести.\n\n"
+            "Запрещено:\n"
+            "- Приветствия, вступления, озвучивание сегодняшней даты, упоминание «расклада».\n"
+            "- Отмазки вроде «всё в твоих руках» и клише.\n"
+            "- Пугалки, травля, реальные злые оскорбления, медицинские/финансовые советы."
+        )
+        answer_text, saw_429_final = await _generate_text(pers_prompt, api_key, temperature=0.8)
+        if not answer_text:
+            if saw_429_final:
+                return "error", "⏳ <b>Превышен лимит запросов к нейросети.</b>\nПопробуйте через минуту.", people
+            return "error", "🕯 Не удалось составить характеристику сейчас — попробуй ещё раз.", people
+        if len(answer_text) > 1200:
+            answer_text = answer_text[:1197] + "..."
+        return "answer", f"{header_block}\n\n{html.escape(answer_text)}", people
+
     # Ready to answer: draw 3-card spread FIRST so outcome card factors into compatibility math
     cards, spread_html, spread_ctx = _draw_spread(topic)
     outcome_card = cards[2][1]
@@ -814,8 +861,6 @@ async def oracle_step(
             "Если 3-я карта (Итог) светлая — признай успех высокомерно («тебе повезёт, не зазнавайся»), "
             "не превращай хорошие карты в негатив."
         )
-    elif topic == "personality":
-        verdict_hint = "В «Итог:» дай чёткий вердикт, что это за человек в двух словах, без лести."
     else:
         verdict_hint = "В «Итог:» дай прямой, конкретный вердикт/ответ на вопрос (1–2 предложения)."
 
