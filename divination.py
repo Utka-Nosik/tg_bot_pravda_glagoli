@@ -512,15 +512,118 @@ async def _generate_json(
     return None, saw_rate_limit
 
 
+BRIGHT_ARCANA = {1, 3, 6, 7, 10, 11, 14, 17, 19, 21}
+TOUGH_ARCANA = {9, 12, 13, 16, 18}
+
+LIFE_PATH_HARMONY: dict[int, tuple[set[int], set[int]]] = {
+    # number: (best_matches, good_matches)
+    1: ({1, 3, 5, 9}, {2, 6, 8, 11}),
+    2: ({2, 4, 6, 8, 11}, {1, 3, 9, 22}),
+    3: ({1, 3, 5, 6, 9}, {2, 7, 8, 33}),
+    4: ({2, 4, 6, 8, 22}, {7, 11}),
+    5: ({1, 3, 5, 7, 9}, {6, 8, 11}),
+    6: ({2, 3, 4, 6, 9, 33}, {1, 5, 8, 11}),
+    7: ({3, 5, 7, 9, 11}, {2, 4, 22}),
+    8: ({2, 4, 6, 8, 22}, {1, 3, 5}),
+    9: ({1, 3, 5, 6, 7, 9, 33}, {2, 11}),
+    11: ({2, 6, 7, 9, 11, 22}, {1, 4, 5, 33}),
+    22: ({2, 4, 8, 11, 22, 33}, {6, 7}),
+    33: ({3, 6, 9, 22, 33}, {2, 11}),
+}
+
+
+def calculate_pair_compatibility(
+    p1: DivinationProfile,
+    p2: DivinationProfile,
+    outcome_card: int | None = None,
+) -> tuple[int, int, int, str]:
+    """
+    Returns (percent, pair_num, pair_arc, verdict_label) calculated from
+    elements, Chinese trines, Life Path numbers, Destiny Arcana, and outcome card.
+    """
+    pair_num = reduce_numerology(p1.life_path + p2.life_path, masters=(11, 22))
+    pair_arc = reduce_arcana(p1.arcana_destiny + p2.arcana_destiny)
+
+    score = 18  # base
+
+    # 1. Zodiac elements (6..26)
+    e1, e2 = p1.zodiac_element, p2.zodiac_element
+    pair_e = {e1, e2}
+    if e1 == e2:
+        score += 21
+    elif pair_e in ({"Огонь", "Воздух"}, {"Земля", "Вода"}):
+        score += 26
+    elif pair_e in ({"Огонь", "Вода"}, {"Земля", "Воздух"}):
+        score += 6
+    else:
+        score += 13
+
+    # 2. Chinese zodiac trines & clashes (2..14)
+    diff = abs(p1.birth_date.year - p2.birth_date.year) % 12
+    if diff in (0, 4, 8):
+        score += 14
+    elif diff == 6:
+        score += 2
+    else:
+        score += 8
+
+    # 3. Numerology Life Path (3..18)
+    best, good = LIFE_PATH_HARMONY.get(p1.life_path, (set(), set()))
+    if p2.life_path in best:
+        score += 18
+    elif p2.life_path in good:
+        score += 11
+    else:
+        score += 3
+
+    # 4. Pair Arcana (4..15)
+    if pair_arc in BRIGHT_ARCANA:
+        score += 15
+    elif pair_arc in TOUGH_ARCANA:
+        score += 4
+    else:
+        score += 10
+
+    # 5. Outcome Tarot card (-6..+9)
+    if outcome_card is not None:
+        if outcome_card in BRIGHT_ARCANA:
+            score += 9
+        elif outcome_card in TOUGH_ARCANA:
+            score -= 6
+        else:
+            score += 3
+
+    # 6. Fine deterministic offset (-4..+6) so pairs don't cluster on identical multiples of 5
+    d1, m1 = p1.birth_date.day, p1.birth_date.month
+    d2, m2 = p2.birth_date.day, p2.birth_date.month
+    offset = ((d1 + d2) * 7 + (m1 + m2) * 13 + abs(d1 - d2) * 3 + p1.arcana_personality + p2.arcana_personality) % 11 - 4
+    score += offset
+
+    percent = max(14, min(97, score))
+    if percent >= 75:
+        verdict = "ДА — сильный союз, будут вместе"
+    elif percent >= 56:
+        verdict = "СКОРЕЕ ДА — хороший шанс, если не будут упрямиться"
+    elif percent >= 40:
+        verdict = "СЛОЖНО (50/50) — притяжение есть, но будут искры и качели"
+    else:
+        verdict = "НЕТ — союз слабый, вместе вряд ли останутся"
+    return percent, pair_num, pair_arc, verdict
+
+
 def _build_people_math_blocks(
     raw_people: list[dict],
-) -> tuple[str, str]:
+    outcome_card: int | None = None,
+    is_compatibility: bool = False,
+) -> tuple[str, str, int | None, str | None]:
     """
     Takes extracted people dicts from Gemini:
       [{"name": "...", "birth_date": "DD.MM.YYYY" | null, "birth_year": int | null, "zodiac": str | null}]
-    Returns (html_header_block, plain_prompt_context_block).
+    Returns (html_header_block, plain_prompt_context_block, compat_percent, compat_verdict).
     """
     profiles: list[DivinationProfile] = []
+    partial_years: list[int] = []
+    partial_names: list[str] = []
     html_lines: list[str] = []
     ctx_lines: list[str] = []
     today = datetime.now(timezone.utc).date()
@@ -544,6 +647,7 @@ def _build_people_math_blocks(
             )
             ctx_lines.append(_profile_context_for_prompt(prof))
         elif name:
+            partial_names.append(name)
             extras_html: list[str] = []
             extras_ctx: list[str] = []
             raw_year = item.get("birth_year")
@@ -552,6 +656,7 @@ def _build_people_math_blocks(
             except (TypeError, ValueError):
                 yr = None
             if yr and 1900 <= yr <= today.year:
+                partial_years.append(yr)
                 ce, ca, cel = get_chinese_sign(yr)
                 extras_html.append(f"{yr} г., {ce} {ca} ({cel})")
                 extras_ctx.append(f"год рождения {yr} ({ca}, стихия {cel})")
@@ -563,11 +668,15 @@ def _build_people_math_blocks(
                 html_lines.append(f"• <b>{html.escape(name)}</b>: {', '.join(extras_html)}")
                 ctx_lines.append(f"Имя: {name}; {', '.join(extras_ctx)}.")
 
+    compat_pct: int | None = None
+    compat_verdict: str | None = None
+
     # Pair compatibility math when exactly 2 full profiles exist
     if len(profiles) == 2:
         p1, p2 = profiles
-        pair_num = reduce_numerology(p1.life_path + p2.life_path, masters=(11, 22))
-        pair_arc = reduce_arcana(p1.arcana_destiny + p2.arcana_destiny)
+        compat_pct, pair_num, pair_arc, compat_verdict = calculate_pair_compatibility(
+            p1, p2, outcome_card=outcome_card
+        )
         pr_rom, pr_title, pr_plus, pr_shadow = MAJOR_ARCANA[pair_arc]
         same_or_pair = (
             f"стихия {p1.zodiac_element}"
@@ -575,16 +684,36 @@ def _build_people_math_blocks(
             else f"{p1.zodiac_element} + {p2.zodiac_element}"
         )
         html_lines.append(
-            f"💞 <b>Совместимость пары:</b> {same_or_pair}, число союза <b>{pair_num}</b>, "
+            f"💞 <b>Совместимость:</b> <b>{compat_pct}%</b> — {same_or_pair}, число союза <b>{pair_num}</b>, "
             f"аркан пары: <b>{pr_rom} — {pr_title} ({pair_arc})</b>"
         )
         ctx_lines.append(
-            f"СОВМЕСТИМОСТЬ ПАРЫ ({p1.name} и {p2.name}): стихии {same_or_pair}; "
-            f"число союза {pair_num} ({NUMEROLOGY_MEANINGS.get(pair_num, '')}); "
+            f"СОВМЕСТИМОСТЬ ПАРЫ ({p1.name} и {p2.name}): ТОЧНЫЙ ПРОЦЕНТ {compat_pct}% ({compat_verdict}); "
+            f"стихии {same_or_pair}; число союза {pair_num} ({NUMEROLOGY_MEANINGS.get(pair_num, '')}); "
             f"аркан пары {pr_rom} {pr_title} (свет: {pr_plus}; тень: {pr_shadow})."
         )
+    elif is_compatibility and (len(profiles) + len(partial_names)) >= 2:
+        # Fallback deterministic compatibility when full dates aren't known
+        seed_str = "|".join(sorted([p.name.lower() for p in profiles] + [n.lower() for n in partial_names]))
+        seed_val = int(hashlib.sha256(seed_str.encode("utf-8")).hexdigest()[:8], 16)
+        base = 24 + (seed_val % 63)  # 24..86
+        if outcome_card in BRIGHT_ARCANA:
+            base += 8
+        elif outcome_card in TOUGH_ARCANA:
+            base -= 7
+        compat_pct = max(16, min(95, base))
+        if compat_pct >= 72:
+            compat_verdict = "ДА — сильное притяжение, будут вместе"
+        elif compat_pct >= 54:
+            compat_verdict = "СКОРЕЕ ДА — хороший шанс"
+        elif compat_pct >= 38:
+            compat_verdict = "СЛОЖНО (50/50) — много искр и сомнений"
+        else:
+            compat_verdict = "НЕТ — вместе вряд ли останутся"
+        html_lines.append(f"💞 <b>Совместимость:</b> <b>{compat_pct}%</b>")
+        ctx_lines.append(f"СОВМЕСТИМОСТЬ ПАРЫ: ТОЧНЫЙ ПРОЦЕНТ {compat_pct}% ({compat_verdict}).")
 
-    return "\n".join(html_lines), "\n\n".join(ctx_lines)
+    return "\n".join(html_lines), "\n\n".join(ctx_lines), compat_pct, compat_verdict
 
 
 def _format_dialog_history(history: list[tuple[str, str]]) -> str:
@@ -663,15 +792,32 @@ async def oracle_step(
             people,
         )
 
-    # Ready to answer: calculate exact Python astrology/numerology/tarot + 3-card spread
-    html_header, math_ctx = _build_people_math_blocks(people)
-    _, spread_html, spread_ctx = _draw_spread(topic)
+    # Ready to answer: draw 3-card spread FIRST so outcome card factors into compatibility math
+    cards, spread_html, spread_ctx = _draw_spread(topic)
+    outcome_card = cards[2][1]
+    html_header, math_ctx, compat_pct, compat_verdict = _build_people_math_blocks(
+        people,
+        outcome_card=outcome_card,
+        is_compatibility=(topic == "compatibility"),
+    )
 
-    verdict_hint = {
-        "future": "В «Итог:» дай прямой, конкретный прогноз — что именно произойдёт (выйдет / не выйдет, удача / задержка).",
-        "personality": "В «Итог:» дай чёткий вердикт, что это за человек в двух словах, без лести.",
-        "compatibility": "В «Итог:» дай прямой вердикт: будут вместе или нет, плюс примерный % совместимости.",
-    }.get(topic, "В «Итог:» дай прямой, конкретный вердикт/ответ на вопрос (1–2 предложения).")
+    if topic == "compatibility" and compat_pct is not None:
+        verdict_hint = (
+            f"В «Итог:» ОБЯЗАТЕЛЬНО опирайся на рассчитанный процент {compat_pct}% ({compat_verdict}). "
+            "НЕ выдумывай другой процент и пиши его цифрами (например, 78%, а не словами). "
+            "Если процент высокий — признай это высокомерно и свысока («как ни странно, вы сработаетесь»), "
+            "НЕ занижай и НЕ говори «нет» всем подряд."
+        )
+    elif topic == "future":
+        verdict_hint = (
+            "В «Итог:» дай прямой, конкретный прогноз — выйдет / не выйдет, удача / задержка. "
+            "Если 3-я карта (Итог) светлая — признай успех высокомерно («тебе повезёт, не зазнавайся»), "
+            "не превращай хорошие карты в негатив."
+        )
+    elif topic == "personality":
+        verdict_hint = "В «Итог:» дай чёткий вердикт, что это за человек в двух словах, без лести."
+    else:
+        verdict_hint = "В «Итог:» дай прямой, конкретный вердикт/ответ на вопрос (1–2 предложения)."
 
     math_section = f"ТОЧНЫЕ РАСЧЁТЫ (используй их, НЕ пересчитывай и НЕ выводи списком заново):\n{math_ctx}\n\n" if math_ctx else ""
 
@@ -685,11 +831,12 @@ async def oracle_step(
         "Сделай КОРОТКИЙ, холодный и безапелляционный расклад на языке вопроса (по умолчанию русский). "
         "Опирайся на 3 карты, знаки, числа и арканы.\n\n"
         "Формат (СТРОГО коротко, всего до 60–80 слов, без Markdown — никаких **, *, #, `):\n"
-        "- По одной короткой строке (1 сжатое предложение) на каждую из 3 карт, привязывая к вопросу.\n"
+        "- По одной короткой строке (1 сжатое предложение) на каждую из 3 карт, привязывая к вопросу. Начинай сразу с расклада, без вступительного абзаца и БЕЗ озвучивания сегодняшней даты.\n"
         f"- Пустая строка и «Итог: ...» (1–2 предложения). {verdict_hint}\n\n"
         "Запрещено:\n"
-        "- Приветствия («Привет, дорогая группа!», «Наш утончённый...»), пафос («Звёзды шепчут...», «энергетика года выводит на уровень...»).\n"
+        "- Приветствия, фразы «слушай внимательно», «твоё любопытство утомительно», «сегодня 18 декабря...», пафос («Звёзды шепчут...»).\n"
         "- Отмазки вроде «всё в твоих руках», «карты показывают направление, а решают люди», «главное верить в себя» — гадай уверенно и по делу!\n"
+        "- Проценты писать словами (пиши только цифрами, например 74%).\n"
         "- Пугающие предсказания (смерть, болезни, катастрофы), травля, опасные медицинские/финансовые советы."
     )
 
